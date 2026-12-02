@@ -8,6 +8,7 @@ const { createWriteStream } = require('node:fs');
 const { createHash, randomUUID } = require('node:crypto');
 const { Transform, Readable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
+const { name, productName, version } = require('../package.json');
 
 const execute = promisify(execFile);
 const cliVersion = '0.172.0';
@@ -113,7 +114,7 @@ class Codex extends EventEmitter {
     const lines = createInterface({ input: this.child.stdout });
     lines.on('line', line => this.receive(line));
     this.ready = this.request('initialize', {
-      clientInfo: { name: 'inkframe', title: require('../package.json').build.productName, version: '0.1.0' },
+      clientInfo: { name, title: productName, version },
       capabilities: { experimentalApi: false, requestAttestation: false },
     }).then(() => this.send({ method: 'initialized' }));
   }

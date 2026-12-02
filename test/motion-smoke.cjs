@@ -66,7 +66,7 @@ async function check() {
     const target = path.join(output, '橘子动态.' + format);
     await electron.evaluate(({ dialog }, output) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: output }); }, target);
     await dialog().getByRole('combobox', { name: '导出格式' }).selectOption(format);
-    await button('导出').click();
+    await dialog().getByRole('button', { name: '导出', exact: true }).click();
     await waitForSuccess('已导出 ' + format.toUpperCase());
     return readFile(target);
   }

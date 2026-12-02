@@ -1,6 +1,7 @@
 {
   "name": "inkframe",
-  "version": "0.1.0",
+  "productName": "闪帧Ai画师",
+  "version": "0.1.1",
   "description": "A layered SVG workbench powered by Codex CLI",
   "author": "Inkframe contributors",
   "license": "MIT",
@@ -39,7 +40,6 @@
   },
   "build": {
     "appId": "org.inkframe.workbench",
-    "productName": "闪帧Ai画师",
     "directories": {
       "output": "dist"
     },

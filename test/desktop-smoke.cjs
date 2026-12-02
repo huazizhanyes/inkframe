@@ -3,6 +3,7 @@ const { strict: assert } = require('node:assert');
 const { mkdtemp, rm, readFile, readdir } = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
+const { unzipSync, strFromU8 } = require('fflate');
 const { readSvg, checkSkinBase } = require('../desktop/svg.cjs');
 
 async function check() {
@@ -86,6 +87,12 @@ async function check() {
 
     await page.getByRole('button', { name: '放大', exact: true }).click();
     await page.getByText('125%').waitFor();
+    const zoomIn = page.getByRole('button', { name: '放大', exact: true });
+    for (let i = 0; i < 16; i++) await zoomIn.click();
+    await page.getByText('500%', { exact: true }).waitFor();
+    await page.locator('.artboard').hover();
+    await page.mouse.wheel(0, -120);
+    await page.getByText('500%', { exact: true }).waitFor();
     await page.getByRole('button', { name: '重置画布' }).click();
     await page.locator('.artboard').hover({ position: { x: 100, y: 120 } });
     await page.mouse.wheel(0, -120);
@@ -132,6 +139,33 @@ async function check() {
     assert.deepEqual(readSvg(await readFile(exportPath, 'utf8')).layers.map(layer => layer.id), ['mouth']);
     await page.getByRole('button', { name: '退出独显' }).click();
     await page.getByRole('button', { name: '清除选中' }).click();
+    const format = page.getByRole('combobox', { name: '静态导出格式' });
+    const exportArt = page.getByRole('button', { name: '导出', exact: true });
+    assert.equal(await format.inputValue(), 'svg');
+    const fullSvg = path.join(profile, 'full.svg');
+    await electron.evaluate(({ dialog }, target) => {
+      dialog.showSaveDialog = async () => ({ canceled: false, filePath: target });
+    }, fullSvg);
+    await exportArt.click();
+    await page.getByText('SVG 已导出').waitFor();
+    assert.equal(readSvg(await readFile(fullSvg, 'utf8')).layers.length, 8);
+    const fla = path.join(profile, 'full');
+    await electron.evaluate(({ dialog }, target) => {
+      dialog.showSaveDialog = async (_window, options) => {
+        if (options.filters[0].extensions[0] !== 'fla') throw new Error('Incorrect FLA file filter');
+        return { canceled: false, filePath: target };
+      };
+    }, fla);
+    await format.selectOption('fla');
+    await exportArt.click();
+    await page.getByText('FLA 已导出').waitFor();
+    const archive = unzipSync(await readFile(fla + '.fla'));
+    const timeline = strFromU8(archive['DOMDocument.xml']);
+    assert.equal(timeline.match(/<DOMLayer name=/g).length, 8);
+    assert.match(timeline, /name="嘴型".*?<DOMFrame index="0" duration="1".*?<DOMShape/);
+    await electron.evaluate(({ dialog }, target) => {
+      dialog.showSaveDialog = async () => ({ canceled: false, filePath: target });
+    }, exportPath);
     await page.getByRole('button', { name: '隐藏 腮红' }).click();
     await page.getByRole('button', { name: '显示 腮红' }).click();
     const select = page.getByRole('combobox', { name: 'Codex 模型' });
@@ -176,6 +210,53 @@ async function check() {
       'https://github.com/huazizhanyes/inkframe/releases/tag/v99.0.0');
     await updates.getByRole('button', { name: '关闭' }).click();
     await electron.evaluate(() => { globalThis.fetch = globalThis.inkframeFetch; });
+    const qrFixtures = [
+      path.join(path.dirname(iconPath), 'icon.png'),
+      path.join(path.dirname(path.dirname(iconPath)), 'demo', 'orange-reference.png'),
+    ];
+    await electron.evaluate(async (_electron, files) => {
+      const { readFile } = process.getBuiltinModule('node:fs/promises');
+      const images = await Promise.all(files.map(file => readFile(file)));
+      const qrEndpoint = 'https://wechat-qun.hzzy.xyz/community-qr.png';
+      globalThis.inkframeQrRequests = [];
+      globalThis.fetch = async (url, options) => {
+        const requestUrl = new URL(url);
+        if (requestUrl.origin + requestUrl.pathname !== qrEndpoint) return globalThis.inkframeFetch(url, options);
+        globalThis.inkframeQrRequests.push(String(url));
+        if (options.cache !== 'no-store') throw new Error('QR request must bypass cache');
+        const request = globalThis.inkframeQrRequests.length;
+        if (request === 1) return new Response(null, { status: 404 });
+        if (request === 3) throw new Error('Offline');
+        return new Response(images[request === 2 ? 0 : 1], { headers: { 'Content-Type': 'image/png' } });
+      };
+    }, qrFixtures);
+    const communityButton = page.getByRole('button', { name: '许愿池' });
+    const community = page.getByRole('dialog', { name: '许愿池' });
+    const appreciation = community.getByRole('img', { name: '微信赞赏码' });
+    const qrImage = community.getByRole('img', { name: '闪帧 Ai 交流群二维码' });
+    await communityButton.click();
+    await community.getByRole('alert').getByText('群二维码更新中').waitFor();
+    await appreciation.evaluate(image => image.decode());
+    await community.getByRole('button', { name: '重试' }).click();
+    await qrImage.evaluate(image => image.decode());
+    assert.ok((await appreciation.boundingBox()).x < (await qrImage.boundingBox()).x);
+    const originalQr = await qrImage.getAttribute('src');
+    await community.getByRole('button', { name: '刷新二维码' }).click();
+    await community.getByRole('alert').getByText('暂时无法加载群二维码').waitFor();
+    await community.getByRole('button', { name: '重试' }).click();
+    await qrImage.evaluate(image => image.decode());
+    assert.notEqual(await qrImage.getAttribute('src'), originalQr);
+    await page.keyboard.press('Escape');
+    await community.waitFor({ state: 'detached' });
+    await communityButton.click();
+    await qrImage.evaluate(image => image.decode());
+    await community.getByRole('button', { name: '关闭' }).click();
+    const qrRequests = await electron.evaluate(() => {
+      globalThis.fetch = globalThis.inkframeFetch;
+      return globalThis.inkframeQrRequests;
+    });
+    assert.equal(new Set(qrRequests).size, 5);
+    console.log('Desktop verified community QR load, retry, refresh and reopen');
     if (relayKey) {
       await page.getByRole('button', { name: 'Codex 设置' }).click();
       await page.getByRole('button', { name: /配置中转站|更换配置/ }).click();
@@ -209,6 +290,7 @@ async function check() {
       await page.getByRole('button', { name: '发送修改' }).click();
       const activity = page.locator('.run-log');
       await activity.getByText('修改中', { exact: true }).waitFor();
+      await page.locator('.drawing-particles').waitFor();
       const timer = page.getByRole('timer', { name: '绘制用时' });
       await timer.waitFor();
       const initialTime = await timer.innerText();
@@ -219,6 +301,7 @@ async function check() {
         throw error;
       });
       await page.getByText('8 个对象图层').waitFor();
+      await page.locator('.drawing-particles').waitFor({ state: 'detached' });
       const current = decodeURIComponent((await page.locator('.paper img').getAttribute('src')).split(',')[1]);
       const original = await readFile(path.join(__dirname, '..', 'resources', 'demo', 'orange.svg'), 'utf8');
       const parts = svg => Array.from(readSvg(svg).root.childNodes)
@@ -257,11 +340,13 @@ async function check() {
       await page.getByRole('img', { name: '参考图' }).waitFor();
       assert.equal(await page.getByRole('textbox', { name: '绘制指令' }).count(), 0);
       await page.getByRole('button', { name: '开始绘制' }).click();
+      await page.locator('.drawing-particles').waitFor();
       await page.getByRole('timer', { name: '绘制用时' }).waitFor();
       const version = page.getByRole('button', { name: /v1 · 初稿/ });
       const draftError = page.locator('.draft-error');
       await version.or(draftError).first().waitFor({ timeout: 240000 });
       assert.equal(await draftError.count(), 0, await draftError.textContent({ timeout: 250 }).catch(() => ''));
+      await page.locator('.drawing-particles').waitFor({ state: 'detached' });
       await page.getByRole('img', { name: '分层 SVG' }).evaluate(image => image.decode());
       await page.getByRole('textbox', { name: '绘制指令' }).waitFor();
       if (process.env.INKFRAME_TEST_PROP) {

@@ -4,7 +4,7 @@ const methods = [
   'status', 'redetect', 'models', 'install', 'pick-cli', 'login', 'cancel-login', 'projects', 'demo',
   'create', 'reference', 'view', 'export', 'finalize', 'run', 'stop', 'provider', 'provider-site', 'verify', 'theme',
   'motion-list', 'motion-generate', 'motion-preview', 'motion-save', 'motion-remove', 'motion-export',
-  'github', 'update-check', 'update-open', 'cli-install-guide', 'project-folder', 'project-folder-pick', 'project-remove',
+  'github', 'community-qr', 'update-check', 'update-open', 'cli-install-guide', 'project-folder', 'project-folder-pick', 'project-remove',
 ];
 const api = Object.fromEntries(methods.map(name => [name, arg => ipcRenderer.invoke('workbench:' + name, arg)]));
 api.dropReference = (id, file) => ipcRenderer.invoke('workbench:reference', { id, file: webUtils.getPathForFile(file) });

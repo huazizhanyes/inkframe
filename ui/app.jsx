@@ -3,12 +3,14 @@ import { createRoot } from 'react-dom/client';
 import { ArrowUp, ArrowUpCircle, Box, Check, ChevronDown, ChevronRight, CircleAlert, CircleHelp, Clock3, Download, Eye, EyeOff, Film, Focus, FolderOpen, GitBranch, Github, History, ImagePlus, Layers3, Maximize, Minus, Moon, Mountain, Plus, Settings2, Smile, Sparkles, Square, Sun, Trash2, X } from 'lucide-react';
 import { Settings, defaultModels, modelLabel } from './settings.jsx';
 import { MotionEditor } from './motion.jsx';
+import { DrawingParticles } from './drawing-particles.jsx';
+import { CommunityDialog } from './community.jsx';
 import './style.css';
 
 const api = window.workbench;
 const types = { expression: ['表情', Smile], scene: ['场景', Mountain], prop: ['道具', Box] };
 const readableError = error => String(error.message || error).replace(/^Error invoking remote method '[^']+': Error: /, '');
-const limitZoom = value => Math.min(400, Math.max(25, value));
+const limitZoom = value => Math.min(500, Math.max(25, value));
 
 function IconButton({ icon: Icon, label, ...props }) {
   return <button className="icon-btn" title={label} aria-label={label} {...props}><Icon size={16}/></button>;
@@ -42,7 +44,7 @@ function UpdateDialog({ close }) {
   </section>;
 }
 
-function Artboard({ view, mode, zoom, changeZoom, hidden, selected, solo, resetKey, choose, drop, canImport }) {
+function Artboard({ view, mode, zoom, changeZoom, hidden, selected, solo, resetKey, choose, drop, canImport, busy }) {
   const [offset, setOffset] = useState([0, 0]);
   const [dragging, setDragging] = useState(false);
   const [panning, setPanning] = useState(false);
@@ -153,6 +155,7 @@ function Artboard({ view, mode, zoom, changeZoom, hidden, selected, solo, resetK
       </div> : <div className="canvas-empty"><ImagePlus size={27}/><strong>{label === '参考图' ? '拖入参考图' : '还没有绘制版本'}</strong>
         {label === '参考图' && <button className="button" disabled={!canImport} onClick={choose}>导入参考图</button>}</div>}
     </div>)}
+    {busy && <DrawingParticles/>}
     {dragging && <div className="drop-overlay"><ImagePlus size={25}/>{canImport ? '松开以导入参考图' : '当前无法导入参考图'}</div>}
   </div>;
 }
@@ -217,6 +220,8 @@ function App() {
   const [status, setStatus] = useState({});
   const [tab, setTab] = useState('layers');
   const [mode, setMode] = useState('result');
+  const [exportFormat, setExportFormat] = useState('svg');
+  const [exporting, setExporting] = useState(false);
   const [selected, setSelected] = useState('');
   const [hidden, setHidden] = useState([]);
   const [expanded, setExpanded] = useState(() => new Set());
@@ -416,10 +421,17 @@ function App() {
     if (files.length === 1) importReference(files[0]);
     else notify('每个项目可导入一张参考图。', true);
   }
-  const exportSvg = layer => attempt(async () => {
-    const saved = await api.export({ id: project.id, version, layer });
-    if (saved) notify('SVG 已导出');
-  });
+  async function exportVersion(format, layer) {
+    setExporting(true);
+    try {
+      await attempt(async () => {
+        const saved = await api.export({ id: project.id, version, layer, format });
+        if (saved) notify(format.toUpperCase() + ' 已导出');
+      });
+    } finally {
+      setExporting(false);
+    }
+  }
   async function send(fresh = false) {
     if (!project || busy || importing || pending || finalizing || previewOnly) return;
     if (!status.authenticated || !model) { openSettings(status.authenticated ? 'models' : 'connection'); return; }
@@ -505,6 +517,7 @@ function App() {
         <IconButton icon={Settings2} label="Codex 设置" onClick={() => openSettings()}/>
         <IconButton icon={Github} label="打开 GitHub 仓库" onClick={() => attempt(api.github)}/>
         <IconButton icon={ArrowUpCircle} label="检查更新" onClick={() => setModal('updates')}/>
+        <button className="button community-entry" onClick={() => setModal('community')}><Sparkles size={14}/>许愿池</button>
       </div>
     </header>
 
@@ -539,7 +552,16 @@ function App() {
               aria-pressed={isFinal} title={isFinal ? '取消定稿标记' : undefined} disabled={busy || importing || finalizing || !view.svg}
               onClick={finalize}><Check size={16}/>{isFinal ? '已定稿' : '设为定稿'}</button>}
             {project?.type === 'expression' && (isFinal || motionProject === projectId) && <button className="button motion-entry" disabled={busy || importing || finalizing || !view.svg} onClick={() => setMotionOpen(true)}><Film size={15}/>{isFinal ? '制作动态表情' : '动态表情'}</button>}
-            <button className="button primary" disabled={!view.svg} onClick={() => exportSvg()}><Download size={15}/>导出 SVG</button></div>
+            <div className="static-export">
+              <button className="button primary" disabled={!view.svg || exporting} onClick={() => exportVersion(exportFormat)}><Download size={15}/>导出</button>
+              <label className="export-format">
+                <select aria-label="静态导出格式" value={exportFormat} disabled={!view.svg || exporting}
+                  onChange={event => setExportFormat(event.target.value)}>
+                  <option value="svg">SVG</option><option value="fla">FLA</option>
+                </select><ChevronDown size={12} aria-hidden="true"/>
+              </label>
+            </div>
+          </div>
         </div>
         <div className="canvas-tools">
           <div className="segmented" aria-label="画布视图">{[['result', '成品'], ['reference', '参考图'], ['compare', '对照']].map(([value, label]) =>
@@ -547,7 +569,7 @@ function App() {
           <div className="zoom"><IconButton icon={Minus} label="缩小" onClick={() => setZoom(limitZoom(zoom - 25))}/><span>{zoom}%</span><IconButton icon={Plus} label="放大" onClick={() => setZoom(limitZoom(zoom + 25))}/><IconButton icon={Maximize} label="重置画布" onClick={() => { setZoom(100); setResetKey(value => value + 1); }}/></div>
         </div>
         <Artboard view={view} zoom={zoom} changeZoom={setZoom} mode={mode} hidden={hidden} selected={selected} solo={solo}
-          resetKey={resetKey} choose={choose} drop={drop} canImport={canImport}/>
+          resetKey={resetKey} choose={choose} drop={drop} canImport={canImport} busy={busy}/>
         <footer className="canvas-status"><span>{view.viewBox ? view.viewBox.slice(2).join(' × ') + ' px' : 'SVG 画布'}</span><span>{view.layers?.length ? view.layers.length + ' 个对象图层' : ''}</span></footer>
       </main>
 
@@ -595,7 +617,7 @@ function App() {
           </div>
           {focused && <div className="layer-focus"><span>修改范围 · {focused.label}</span>
             <IconButton icon={Focus} label={solo ? '退出独显' : '独显图层'} aria-pressed={solo} onClick={() => setSolo(!solo)}/>
-            <IconButton icon={Download} label="导出图层" onClick={() => exportSvg(focused.id)}/>
+            <IconButton icon={Download} label="导出图层" disabled={exporting} onClick={() => exportVersion('svg', focused.id)}/>
             <IconButton icon={X} label="清除选中" onClick={() => { setSelected(''); setSolo(false); }}/>
           </div>}
           {previewOnly ? <button className="button primary branch-action" onClick={() => setBranchBase(version)}><GitBranch size={16}/>从 v{activeVersion.number} 继续</button> :
@@ -615,7 +637,8 @@ function App() {
     </div>
 
     {modal && <div className="modal-backdrop" onMouseDown={event => { if (!pending && !managing && event.target === event.currentTarget) setModal(''); }}>
-      {modal === 'updates' ? <UpdateDialog close={() => setModal('')}/> : <section className={'modal ' + (modal === 'settings' ? 'settings-modal' : '')} role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      {modal === 'community' ? <CommunityDialog close={() => setModal('')}/>
+        : modal === 'updates' ? <UpdateDialog close={() => setModal('')}/> : <section className={'modal ' + (modal === 'settings' ? 'settings-modal' : '')} role="dialog" aria-modal="true" aria-labelledby="modal-title">
         <div className="modal-title"><h2 id="modal-title">{modal === 'new' ? '新建项目' : settingsTab === 'relay' ? '配置 Codex 中转站' : 'Codex 设置'}</h2>
           <IconButton icon={X} label="关闭" disabled={pending || managing} onClick={() => settingsTab === 'relay' && modal === 'settings' ? setSettingsTab('connection') : setModal('')}/></div>
         {modal === 'new' ? <form onSubmit={event => { event.preventDefault(); attempt(async () => {

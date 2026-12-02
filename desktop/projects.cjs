@@ -3,6 +3,7 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { renderAsync } = require('@resvg/resvg-js');
 const { XMLSerializer } = require('@xmldom/xmldom');
+const { createStaticFla } = require('./fla.cjs');
 const { readSvg, previewSvg, layerDetails, selectLayers, checkLayerEdit, checkSkinBase } = require('./svg.cjs');
 
 const skills = { expression: 'layered-svg-redraw', scene: 'layered-svg-scene', prop: 'layered-svg-prop' };
@@ -209,13 +210,16 @@ class Projects {
     return { reference, svg, layers, viewBox: info?.viewBox ?? null, preview: info && previewSvg(info) };
   }
 
-  async export(project, versionId, target, layer) {
+  async export(project, versionId, target, layer, format = 'svg') {
     const version = project.versions.find(item => item.id === versionId);
     if (!version) throw new Error('请选择要导出的版本。');
     const svg = await fs.readFile(this.versionPath(project, version), 'utf8');
-    const { root, layers } = readSvg(svg);
+    const info = readSvg(svg);
+    const { root, layers } = info;
     if (layer && !layers.some(item => item.id === layer)) throw new Error('该图层不在当前版本中。');
-    await fs.writeFile(target, layer ? selectLayers(root, new Set([layer])) : svg, 'utf8');
+    const data = format === 'fla' ? createStaticFla(info, project.name, path.basename(target, '.fla'))
+      : layer ? selectLayers(root, new Set([layer])) : svg;
+    await fs.writeFile(target, data);
   }
 
   async stage(project, versionId, { includeReference = true } = {}) {

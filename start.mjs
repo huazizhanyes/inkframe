@@ -8,7 +8,7 @@ import { Data, NtExecutable, NtExecutableResource, Resource } from 'resedit';
 const root = dirname(fileURLToPath(import.meta.url));
 
 async function windowsExecutable() {
-  const { build: { productName } } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
+  const { productName } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
   const target = join(dirname(electron), productName + '.exe');
   const iconPath = join(root, 'resources', 'branding', 'icon.ico');
   const [runtime, icon, launcher, manifest, script] = await Promise.all([

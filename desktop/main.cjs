@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, Tray, ipcMain, dialog, shell, safeStorage } = require('electron');
+const { app, BrowserWindow, Menu, Tray, ipcMain, dialog, shell, safeStorage, nativeImage } = require('electron');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
@@ -8,11 +8,13 @@ const { MotionProjects, formats: motionFormats } = require('./motion-projects.cj
 const { openDrawingThread } = require('./drawing-threads.cjs');
 const { recommendedUrl, providerUrl, modelId, providerId, providerServer, validateProvider } = require('./providers.cjs');
 const { repositoryUrl, latestRelease, releaseUrl } = require('./updates.cjs');
+const { fetchCommunityQr } = require('./community.cjs');
 
 const root = path.join(__dirname, '..');
 const installed = app.isPackaged && !process.defaultApp;
 const resources = installed ? path.join(process.resourcesPath, 'workbench') : path.join(root, 'resources');
-const { appId, productName } = require('../package.json').build;
+const appId = 'org.inkframe.workbench';
+const { productName } = require('../package.json');
 const taskbarAppId = installed ? appId : appId + '.source';
 const iconPath = path.join(resources, 'branding', process.platform === 'win32' ? 'icon.ico' : 'icon.png');
 const userData = app.getPath('userData');
@@ -557,6 +559,12 @@ else {
     motions = new MotionProjects(projects);
     register('status', async () => ({ ...await status(), automaticInstall: process.platform === 'win32' }));
     register('github', () => shell.openExternal(repositoryUrl));
+    register('community-qr', async () => {
+      const bytes = await fetchCommunityQr();
+      const image = nativeImage.createFromBuffer(bytes);
+      if (image.isEmpty()) throw new Error('二维码图片已损坏。');
+      return 'data:image/png;base64,' + bytes.toString('base64');
+    });
     register('update-check', () => latestRelease(app.getVersion()));
     register('update-open', ({ tag }) => shell.openExternal(releaseUrl(tag)));
     register('theme', theme => {
@@ -698,16 +706,19 @@ else {
       try { return await projects.setFinal(await projects.get(id), version); }
       finally { finalizing = false; }
     });
-    register('export', async ({ id, version, layer }) => {
+    register('export', async ({ id, version, layer, format = 'svg' }) => {
+      if (format !== 'svg' && (format !== 'fla' || layer)) throw new Error('导出格式无效。');
       const store = projects;
       const project = await store.get(id);
       const safeName = project.name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
       const destination = await dialog.showSaveDialog(window, {
-        defaultPath: path.join(store.folder, safeName + (layer ? '-' + layer.replace(/:/g, '-') : '') + '.svg'),
-        filters: [{ name: 'SVG', extensions: ['svg'] }],
+        defaultPath: path.join(store.folder, safeName + (layer ? '-' + layer.replace(/:/g, '-') : '') + '.' + format),
+        filters: [{ name: format === 'fla' ? 'Adobe Animate FLA' : 'SVG', extensions: [format] }],
       });
       if (destination.canceled || !destination.filePath) return false;
-      await store.export(project, version, destination.filePath, layer);
+      const target = destination.filePath.toLowerCase().endsWith('.' + format)
+        ? destination.filePath : destination.filePath + '.' + format;
+      await store.export(project, version, target, layer, format);
       return true;
     });
     register('run', args => run(args));

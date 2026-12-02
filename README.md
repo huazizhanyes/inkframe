@@ -2,6 +2,8 @@
 
 用 Codex 把参考图重绘成可编辑的分层 SVG。支持表情、场景和道具，也可以把定稿表情做成带嘴型和眨眼的动画，导出 Animate 工程。
 
+**[下载 Windows 安装包](https://github.com/huazizhanyes/inkframe/releases/latest)**
+
 **推荐 Codex 中转站 · [HZZY 中转站](https://sub2api.hzzy.top/)**
 
 在站点获取 API 密钥，再到应用的「Codex 设置 → 配置中转站」粘贴密钥并验证。已有可用的本机 Codex 时，可以直接开始绘制。
@@ -45,6 +47,18 @@
 - 打开「Codex 设置 → 存储」选择项目目录。参考图、分层 SVG、版本和动态稿一起保存。切换时可以复制已有项目，也可以直接打开新目录。
 - 点项目行右侧的回收站图标，确认后将该项目移到系统回收站。
 
+## 许愿池与群二维码
+
+点击右上角「许愿池」，左边是随软件附带的微信赞赏码，右边是交流群二维码。每次打开弹窗或点击「刷新二维码」都会重新获取群码。
+
+| 微信赞赏 | 加入交流群 |
+| :---: | :---: |
+| <img src="ui/assets/appreciation-qr.jpg" alt="微信赞赏码" width="220"> | <img src="https://wechat-qun.hzzy.xyz/community-qr.png" alt="微信交流群二维码" width="220"> |
+
+[直接打开最新群码](https://wechat-qun.hzzy.xyz/community-qr.png)
+
+维护者在微信里生成新群码后，登录[二维码管理后台](https://wechat-qun.hzzy.xyz/admin)，上传并发布新 PNG。发布后在软件的许愿池里点「刷新二维码」确认。换码无需重新打包，二维码的有效期以微信为准。
+
 ## 从源码运行
 
 需要 Node.js 24 或更新版本。应用预览和 SVG 导出无需 Python。随表情 Skill 提供的独立辅助脚本保留其原有依赖。
@@ -79,7 +93,7 @@ DMG 输出到 `dist/`，分别适用于 Apple Silicon 和 Intel。当前桌面�
 
 ## 版本发布
 
-应用右上角的 GitHub 图标打开本仓库。点击「检查更新」可比较当前版本和 GitHub 最新正式 Release，发现新版本后可打开下载页面。
+应用右上角的 GitHub 图标打开本仓库。点击「检查更新」，发现新版本后打开下载页面。Windows 用户关闭应用后运行新版安装包，即可覆盖升级。项目和应用配置保存在用户数据目录。
 
 发布时同步更新 `package.json` 和 `package-lock.json` 中的版本号，例如使用 `npm version patch`。在 GitHub 发布对应的 `vX.Y.Z` 正式 Release，并上传已测试的 Windows 安装包和 macOS DMG。
 
