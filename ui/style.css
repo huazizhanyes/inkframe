@@ -170,6 +170,9 @@ textarea:focus-visible { outline: none; }
 .connection-card, .relay-recommendation { display: flex; align-items: flex-start; gap: 12px; padding: 14px; border: 1px solid #dce2d9; border-radius: 8px; background: #f4f5ef; }
 .connection-card.ready, .relay-recommendation { background: #edf5ee; border-color: #cbded0; }
 .connection-icon { flex: none; display: grid; place-items: center; width: 34px; height: 34px; border-radius: 7px; background: #e8ede5; color: var(--green); }
+.connection-spinner { animation: connection-spin 1.1s linear infinite; }
+@keyframes connection-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .connection-spinner { animation: none; } }
 .connection-card.ready .connection-icon, .relay-recommendation .connection-icon { background: #dbece0; }
 .connection-card h3 { margin: 0; font-size: 15px; }
 .connection-card.ready h3 { color: var(--green); }

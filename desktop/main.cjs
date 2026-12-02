@@ -557,7 +557,7 @@ else {
     settings = await fs.readFile(config, 'utf8').then(JSON.parse).catch(() => ({}));
     projects = new Projects(settings.projectsFolder || path.join(home, 'projects'), resources, decodeImage);
     motions = new MotionProjects(projects);
-    register('status', async () => ({ ...await status(), automaticInstall: process.platform === 'win32' }));
+    register('status', async () => ({ ...await status(), automaticInstall: process.platform === 'win32', canPickCli: process.platform === 'darwin' }));
     register('github', () => shell.openExternal(repositoryUrl));
     register('community-qr', async () => {
       const bytes = await fetchCommunityQr();
@@ -586,30 +586,29 @@ else {
     register('provider-site', () => shell.openExternal(recommendedUrl));
     register('cli-install-guide', () => shell.openExternal('https://developers.openai.com/codex/cli/'));
     register('install', async () => {
-      if (active || switching || managingProjects) throw new Error('请等待当前操作完成。');
+      if (active || switching || login || managingProjects) throw new Error('请等待当前操作完成。');
       if (!installation) installation = (async () => {
         const installed = await installCli(runtime, progress => publish({ kind: 'download', ...progress }));
-        settings.executable = installed.file;
-        await writeJson(config, settings);
+        const next = { ...settings, executable: installed.file };
+        try { await writeJson(config, next); }
+        catch { throw new Error('Codex 已下载，但无法保存安装位置。请检查应用数据目录权限后重试。'); }
+        settings = next;
         await connection?.catch(() => {});
         resetConnection();
-        return installed;
       })().finally(() => { installation = null; });
       return installation;
     });
-    register('pick-cli', async () => {
-      if (active || installation || switching || managingProjects) throw new Error('请等待当前操作完成。');
-      const chosen = await dialog.showOpenDialog(window, {
-        properties: ['openFile'],
-        ...(process.platform === 'win32' && { filters: [{ name: 'Codex CLI', extensions: ['exe'] }] }),
-      });
+    if (process.platform === 'darwin') register('pick-cli', async () => {
+      if (active || installation || switching || login || managingProjects) throw new Error('请等待当前操作完成。');
+      const chosen = await dialog.showOpenDialog(window, { properties: ['openFile'] });
       if (chosen.canceled) return false;
       const file = chosen.filePaths[0];
       const located = await locateCli(runtime, file);
       if (located?.file !== file) throw new Error('请选择可用的 Codex CLI。');
-      if (active || installation || switching || managingProjects) throw new Error('请等待当前操作完成。');
-      settings.executable = file;
-      await writeJson(config, settings);
+      if (active || installation || switching || login || managingProjects) throw new Error('请等待当前操作完成。');
+      const next = { ...settings, executable: file };
+      await writeJson(config, next);
+      settings = next;
       await connection?.catch(() => {});
       resetConnection();
       return true;

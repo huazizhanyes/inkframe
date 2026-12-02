@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowUpRight, Check, CircleAlert, FolderOpen, RefreshCw, Search, Server, Terminal, X } from 'lucide-react';
+import { ArrowUpRight, Check, CircleAlert, Download, FolderOpen, RefreshCw, Search, Server, Terminal, X } from 'lucide-react';
 
 export const defaultModels = ['gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.2-astra'];
 const labels = {
@@ -13,12 +13,12 @@ const api = window.workbench;
 const defaultRelay = 'https://sub2api.hzzy.top/';
 
 const connectionStates = {
-  'missing-cli': ['未安装 Codex CLI', '安装官方 CLI，或选择已经下载的 Codex 程序。'],
-  'server-error': ['Codex CLI 启动异常', '重新检测，或更换 Codex CLI 后再试。'],
-  credentials: ['Codex 缺少登录或密钥', '配置中转站，或使用 ChatGPT 账号登录。'],
-  detected: ['已检测到 Codex 配置', '可以直接开始绘制，也可以先验证带图请求。'],
-  ready: ['Codex 可用', '已通过 Codex 带图请求验证。'],
-  unavailable: ['Codex 请求失败', '检查下方原因，再验证连接或更换配置。'],
+  'missing-cli': ['还未安装 Codex', '点击下方按钮，软件会下载并安装 Codex。'],
+  'server-error': ['Codex 暂时无法启动', '请重新检测。若问题持续，可以重新安装 Codex。'],
+  credentials: ['连接 Codex', '可使用推荐的 HZZY 中转站、自定义中转站或 ChatGPT 账号。'],
+  detected: ['已检测到 Codex 配置', '可以开始绘制，也可以先验证连接。'],
+  ready: ['Codex 已连接', '可以开始绘制。'],
+  unavailable: ['Codex 连接失败', '检查下方原因，再验证连接或更换配置。'],
 };
 
 function normalizedUrl(value) {
@@ -73,24 +73,33 @@ function RelayForm({ provider, disabled, pending, connect, cancel }) {
 }
 
 export function Settings({
-  status, models, modelError, visible, toggleModel, resetModels, tab, setTab, pending, busy, refreshing, download, setup, connect, verify, refresh,
-  projectFolder, changeProjectFolder, managing,
+  status, statusError, models, modelError, visible, toggleModel, resetModels, tab, setTab, pending, busy, refreshing,
+  download, installError, installCodex, setup, connect, verify, refresh, close, projectFolder, changeProjectFolder, managing,
 }) {
   const provider = status.provider ?? {};
   const active = provider.kind ?? 'local';
   const profile = provider.profiles?.[active];
   const [query, setQuery] = useState('');
   const [issue, setIssue] = useState('');
-  const disabled = pending || busy || refreshing;
+  const disabled = pending || busy || refreshing || managing;
   const activeLabel = active === 'local' ? '本机 Codex' : active === 'recommended' ? 'HZZY 中转站' : '自定义中转站';
   const filtered = models.filter(item => (modelLabel(item) + ' ' + item.id).toLowerCase().includes(query.trim().toLowerCase()));
   const unavailable = visible.filter(id => !models.some(item => item.id === id));
-  const state = status.state;
+  const state = statusError ? 'check-error' : status.state;
+  const missing = state === 'missing-cli';
+  const startupError = state === 'server-error';
   const ready = state === 'ready';
-  const [heading, description] = connectionStates[state] ?? ['正在检测 Codex', '正在检查本机 Codex CLI 和凭据。'];
+  const checking = !state || (refreshing && !pending && !status.loginPending);
+  const [heading, description] = checking ? ['正在检测 Codex', '正在检查本机安装和连接。']
+    : statusError ? ['检测未完成', '可以再试一次。']
+    : missing && !status.automaticInstall ? ['还未安装 Codex', '当前系统需先安装 Codex，安装后应用可以重新检测。']
+    : startupError && !status.automaticInstall ? ['Codex 暂时无法启动', '请重新检测，或重新配置连接。']
+    : connectionStates[state];
   const canVerify = ['detected', 'ready', 'unavailable'].includes(state);
-  const canConfigure = !!status.cli && (state !== 'server-error' || !!profile);
-  const StatusIcon = ready ? Check : state === 'unavailable' || state === 'server-error' ? CircleAlert : Terminal;
+  const canConfigure = !!status.cli && state !== 'check-error' && (!startupError || !!profile);
+  const canStart = ready || state === 'detected';
+  const installButton = (missing || startupError) && status.automaticInstall;
+  const StatusIcon = ready ? Check : state === 'unavailable' || startupError || statusError ? CircleAlert : Terminal;
 
   async function useLocal() {
     setIssue('');
@@ -103,9 +112,9 @@ export function Settings({
 
   return <>
     <div className="settings-tabs segmented" aria-label="设置页面">
-      <button aria-pressed={tab === 'connection'} onClick={() => setTab('connection')}>连接</button>
-      <button aria-pressed={tab === 'models'} onClick={() => setTab('models')}>模型</button>
-      <button aria-pressed={tab === 'storage'} onClick={() => setTab('storage')}>存储</button>
+      <button aria-pressed={tab === 'connection'} disabled={!!download} onClick={() => setTab('connection')}>连接</button>
+      <button aria-pressed={tab === 'models'} disabled={!!download} onClick={() => setTab('models')}>模型</button>
+      <button aria-pressed={tab === 'storage'} disabled={!!download} onClick={() => setTab('storage')}>存储</button>
     </div>
     {tab === 'storage' ? <div className="storage-settings">
       <label className="field">项目存储位置<input readOnly value={projectFolder} spellCheck={false}/></label>
@@ -115,35 +124,44 @@ export function Settings({
       </button>
     </div> : tab === 'connection' ? <>
       <div className={'connection-card' + (ready ? ' ready' : '')} role="status">
-        <span className="connection-icon"><StatusIcon size={20}/></span>
+        <span className="connection-icon">{download ? <RefreshCw size={19} className="connection-spinner"/> : <StatusIcon size={20}/>}</span>
         <div>
-          <h3>{status.loginPending ? '等待完成 ChatGPT 登录' : heading}</h3>
-          <p>{status.loginPending ? '请在浏览器完成登录，返回后会自动检测。' : description}</p>
-          {status.cli && <small>{activeLabel} · CLI {status.cli.version}{ready && status.verifiedModel ? ' · ' + status.verifiedModel : ''}</small>}
-          {profile?.baseUrl && <small>{profile.baseUrl}</small>}
+          <h3>{download || (status.loginPending ? '等待完成 ChatGPT 登录' : heading)}</h3>
+          <p>{download ? '完成后会自动进入下一步。' : status.loginPending ? '请在浏览器完成登录，返回后会自动检测。' : description}</p>
+          {!download && state === 'credentials' && !status.loginPending &&
+            <small>推荐中转站 · {provider.recommendedUrl || defaultRelay}</small>}
+          {!download && state !== 'credentials' && status.cli && <small>{activeLabel} · CLI {status.cli.version}{ready && status.verifiedModel ? ' · ' + status.verifiedModel : ''}</small>}
+          {!download && profile?.baseUrl && <small>{profile.baseUrl}</small>}
         </div>
       </div>
-      {(status.error || issue) && <p className="error-text" role="alert">{status.error || issue}</p>}
-      <div className="connection-actions">
-        {(!status.cli || state === 'server-error') && state && <>
-          <button className="button primary" disabled={disabled} onClick={() => setup(status.automaticInstall ? api.install : api['cli-install-guide'])}>
-            {status.automaticInstall ? download || '安装官方 CLI' : '查看官方安装说明'}
-          </button>
-          <button className="button" disabled={disabled} onClick={() => setup(api['pick-cli'])}>选择程序</button>
-        </>}
-        {canConfigure && !status.loginPending && <button className={'button' + (state === 'credentials' || ready ? ' primary' : '')}
-          disabled={disabled} onClick={() => { setIssue(''); setTab('relay'); }}>{profile || ready ? '更换配置' : '配置中转站'}</button>}
-        {active === 'local' && state === 'credentials' && <button className="button" disabled={disabled}
-          onClick={() => setup(status.loginPending ? api['cancel-login'] : api.login)}>
-          {status.loginPending ? '取消登录' : '使用 ChatGPT 登录'}
-        </button>}
-        {canVerify && <button className={'button' + (ready ? '' : ' primary')} disabled={disabled}
-          title="通过 Codex 发送内置样例图，可能产生少量用量"
-          onClick={() => setup(verify)}><Check size={14}/>{pending ? '正在处理…' : ready ? '重新验证' : '验证连接'}</button>}
-        <button className="button" disabled={disabled || !!status.loginPending} onClick={() => setup(api.redetect)}><RefreshCw size={13}/>重新检测</button>
-        {active !== 'local' && <button className="button" disabled={disabled} onClick={useLocal}>切回本机 Codex</button>}
-      </div>
-      {canVerify && !ready && <p className="privacy-note">验证会通过 Codex 发送内置样例图，可能产生少量用量。</p>}
+      {!checking && !download && <>
+        {(statusError || (installButton && installError) || status.error || issue) &&
+          <p className="error-text" role="alert">{statusError || (installButton && installError) || status.error || issue}</p>}
+        <div className="connection-actions">
+          {status.loginPending ? <button className="button" disabled={disabled}
+            onClick={() => setup(api['cancel-login'])}>取消登录</button> : <>
+            {canStart && <button className="button primary" disabled={disabled} onClick={close}>开始绘制</button>}
+            {(startupError || state === 'check-error' || (missing && !status.automaticInstall)) &&
+              <button className="button primary" disabled={disabled} onClick={() => setup(api.redetect)}><RefreshCw size={13}/>重新检测</button>}
+            {installButton && <button className={missing ? 'button primary' : 'button'} disabled={disabled} onClick={installCodex}>
+              <Download size={15}/>{installError ? '重试安装' : startupError ? '重新安装 Codex' : '一键安装 Codex'}
+            </button>}
+            {missing && !status.automaticInstall && <button className="button" disabled={disabled}
+              onClick={() => setup(api['cli-install-guide'])}>查看官方安装说明</button>}
+            {(missing || startupError) && status.canPickCli && <button className="button" disabled={disabled}
+              onClick={() => setup(api['pick-cli'])}>选择程序</button>}
+            {canConfigure && <button className={state === 'credentials' ? 'button primary' : 'button'} disabled={disabled}
+              onClick={() => { setIssue(''); setTab('relay'); }}>{profile || ready ? '更换配置' : '配置中转站'}</button>}
+            {active === 'local' && state === 'credentials' && <button className="button" disabled={disabled}
+              onClick={() => setup(api.login)}>使用 ChatGPT 登录</button>}
+            {canVerify && <button className={state === 'unavailable' ? 'button primary' : 'button'} disabled={disabled}
+              title="通过 Codex 发送内置样例图，可能产生少量用量"
+              onClick={() => setup(verify)}><Check size={14}/>{pending ? '正在处理…' : ready ? '重新验证' : '验证连接'}</button>}
+            {canConfigure && active !== 'local' && <button className="button" disabled={disabled} onClick={useLocal}>切回本机 Codex</button>}
+          </>}
+        </div>
+        {canVerify && !ready && <p className="privacy-note">验证会通过 Codex 发送内置样例图，可能产生少量用量。</p>}
+      </>}
     </> : <>
       <div className="model-tools">
         <label className="model-search"><Search size={16}/><input aria-label="搜索模型" placeholder="搜索模型名称或 ID" value={query} onChange={event => setQuery(event.target.value)}/>

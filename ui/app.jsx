@@ -218,6 +218,7 @@ function App() {
   const [models, setModels] = useState([]);
   const [modelError, setModelError] = useState('');
   const [status, setStatus] = useState({});
+  const [statusError, setStatusError] = useState('');
   const [tab, setTab] = useState('layers');
   const [mode, setMode] = useState('result');
   const [exportFormat, setExportFormat] = useState('svg');
@@ -246,6 +247,7 @@ function App() {
   const [notice, setNotice] = useState(null);
   const [pending, setPending] = useState(false);
   const [download, setDownload] = useState('');
+  const [installError, setInstallError] = useState('');
   const [importing, setImporting] = useState(false);
   const [finalizing, setFinalizing] = useState(false);
   const [refreshing, setRefreshing] = useState(true);
@@ -299,12 +301,14 @@ function App() {
       if (id !== refreshId.current) return;
       setStatus(next);
       setModels(available);
+      setStatusError('');
       setModelError('');
     } catch (error) {
       if (id !== refreshId.current) return;
       setStatus(next ?? {});
       setModels([]);
-      setModelError(readableError(error));
+      setStatusError(next ? '' : '暂时无法检测 Codex。请重新检测。');
+      setModelError(next ? readableError(error) : '');
     } finally { if (id === refreshId.current) setRefreshing(false); }
   }
 
@@ -324,7 +328,11 @@ function App() {
     return api.events(event => {
       if (event.kind === 'connection') refresh();
       if (event.kind === 'notice') notify(event.message, event.error);
-      if (event.kind === 'download') setDownload(event.extracting ? '正在解包' : '已下载 ' + Math.floor(event.bytes / 1048576) + ' MB');
+      if (event.kind === 'download') {
+        const progress = event.total ? Math.min(100, Math.floor(100 * event.bytes / event.total)) + '%'
+          : event.bytes ? Math.floor(event.bytes / 1048576) + ' MB' : '';
+        setDownload(event.phase === 'install' ? '正在校验和安装' : ['正在下载 Codex', progress].filter(Boolean).join(' · '));
+      }
       if (event.kind === 'finished') {
         setBusy(false);
         setStartedAt(null);
@@ -477,7 +485,23 @@ function App() {
   async function setup(action) {
     setPending(true);
     try { await attempt(async () => { await action(); await refresh(); }); }
-    finally { setPending(false); setDownload(''); }
+    finally { setPending(false); }
+  }
+  async function installCodex() {
+    if (pending) return;
+    setPending(true);
+    setInstallError('');
+    setDownload('正在准备安装');
+    try {
+      await api.install();
+      setDownload('正在检查 Codex');
+      await refresh();
+    } catch (error) {
+      setInstallError(readableError(error));
+    } finally {
+      setDownload('');
+      setPending(false);
+    }
   }
   async function connectProvider(draft) {
     setPending(true);
@@ -651,9 +675,10 @@ function App() {
         </form> : <Settings status={status} models={models} modelError={modelError} visible={visible}
           toggleModel={id => updatePreference({ visible: visible.includes(id) ? visible.filter(value => value !== id) : [...visible, id] })}
           resetModels={() => updatePreference({ visible: undefined, selected: undefined })}
-          tab={settingsTab} setTab={setSettingsTab} pending={pending} busy={busy} refreshing={refreshing} download={download}
-           setup={setup} connect={connectProvider} verify={() => api.verify(profile?.model || model || status.configuredModel)} refresh={refresh}
-           projectFolder={projectFolder} changeProjectFolder={changeProjectFolder} managing={managing}/>}
+          tab={settingsTab} setTab={setSettingsTab} pending={pending} busy={busy} refreshing={refreshing}
+          download={download} installError={installError} installCodex={installCodex} statusError={statusError}
+          setup={setup} connect={connectProvider} verify={() => api.verify(profile?.model || model || status.configuredModel)} refresh={refresh}
+          close={() => setModal('')} projectFolder={projectFolder} changeProjectFolder={changeProjectFolder} managing={managing}/>}
       </section>}
     </div>}
     {motionOpen && <MotionEditor project={project} version={version} layers={view.layers ?? []} svg={view.svg} model={model}

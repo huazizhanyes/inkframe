@@ -41,6 +41,9 @@ async function locateCli(runtime, configured) {
       .filter(entry => entry.isDirectory()).map(entry => path.join(desktopBin, entry.name, executableName));
     candidates.push(...direct);
   }
+  if (process.platform === 'win32' && process.resourcesPath) {
+    candidates.push(path.join(process.resourcesPath, 'workbench', 'codex-cli', 'bin', executableName));
+  }
   for (const file of new Set(candidates.filter(Boolean))) {
     try {
       const { stdout } = await execute(file, ['--version'], { windowsHide: true, timeout: 5000 });
@@ -53,32 +56,39 @@ async function locateCli(runtime, configured) {
 async function installCli(runtime, progress) {
   const hash = windowsPackages[process.arch];
   if (process.platform !== 'win32' || !hash) throw new Error('自动安装支持 Windows x64 和 ARM64。');
-  await fs.mkdir(runtime, { recursive: true });
-  const temporary = await fs.mkdtemp(path.join(runtime, 'download-'));
+  let temporary;
   try {
-    const response = await fetch(
-      'https://registry.npmjs.org/@openai/codex/-/codex-' + cliVersion + '-win32-' + process.arch + '.tgz',
-      { signal: AbortSignal.timeout(600000) },
-    );
-    if (!response.ok || !response.body) throw new Error('Codex 下载失败 (' + response.status + ')');
+    await fs.mkdir(runtime, { recursive: true });
+    temporary = await fs.mkdtemp(path.join(runtime, 'download-'));
     const digest = createHash('sha512');
     let bytes = 0;
     let reported = 0;
-    const total = Number(response.headers.get('content-length'));
     const archive = path.join(temporary, 'codex.tgz');
-    await pipeline(Readable.fromWeb(response.body), new Transform({
-      transform(chunk, _encoding, done) {
-        digest.update(chunk);
-        bytes += chunk.length;
-        if (bytes - reported > 1024 * 1024) {
-          progress({ bytes, total });
-          reported = bytes;
-        }
-        done(null, chunk);
-      },
-    }), createWriteStream(archive));
-    if (digest.digest('base64') !== hash) throw new Error('安装包校验失败。');
-    progress({ extracting: true });
+    progress({ phase: 'download' });
+    try {
+      const response = await fetch(
+        'https://registry.npmjs.org/@openai/codex/-/codex-' + cliVersion + '-win32-' + process.arch + '.tgz',
+        { signal: AbortSignal.timeout(600000) },
+      );
+      if (!response.ok || !response.body) throw new Error('下载请求失败。');
+      const total = Number(response.headers.get('content-length'));
+      await pipeline(Readable.fromWeb(response.body), new Transform({
+        transform(chunk, _encoding, done) {
+          digest.update(chunk);
+          bytes += chunk.length;
+          if (bytes - reported >= 1024 * 1024) {
+            progress({ phase: 'download', bytes, total });
+            reported = bytes;
+          }
+          done(null, chunk);
+        },
+      }), createWriteStream(archive));
+    } catch (error) {
+      if (['ENOSPC', 'EACCES', 'EPERM', 'EROFS'].includes(error.code)) throw error;
+      throw new Error('无法下载 Codex。请检查网络是否能访问官方 npm 下载源，再点击重试。');
+    }
+    progress({ phase: 'install' });
+    if (digest.digest('base64') !== hash) throw new Error('Codex 安装包校验失败，请重新下载。');
     const extracted = path.join(temporary, 'extracted');
     await fs.mkdir(extracted);
     await execute('tar.exe', ['-xf', archive, '-C', extracted], { timeout: 240000, windowsHide: true });
@@ -95,8 +105,16 @@ async function installCli(runtime, progress) {
       await fs.rename(extracted, destination);
     }
     return { file: path.join(destination, path.relative(extracted, executable)), version: cliVersion };
+  } catch (error) {
+    if (error.code === 'ENOSPC') throw new Error('磁盘空间不足。请释放空间后重试。');
+    if (['EACCES', 'EPERM', 'EROFS'].includes(error.code)) {
+      throw new Error('无法写入应用数据目录。请检查文件夹权限后重试。');
+    }
+    if (error.path === 'tar.exe') throw new Error('Windows 无法解包 Codex。请检查系统是否提供 tar.exe 后重试。');
+    if (error.code || error.killed) throw new Error('Windows 无法安装或启动 Codex，请重试。');
+    throw error;
   } finally {
-    await fs.rm(temporary, { recursive: true, force: true });
+    if (temporary) await fs.rm(temporary, { recursive: true, force: true }).catch(() => {});
   }
 }
 
