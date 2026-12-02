@@ -1,9 +1,31 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { readSvg, layerDetails, selectLayers, checkLayerEdit, checkSkinBase } = require('./svg.cjs');
+const { renderAsync } = require('@resvg/resvg-js');
+const { XMLSerializer } = require('@xmldom/xmldom');
+const { readSvg, previewSvg, layerDetails, selectLayers, checkLayerEdit, checkSkinBase } = require('./svg.cjs');
 
 const skills = { expression: 'layered-svg-redraw', scene: 'layered-svg-scene', prop: 'layered-svg-prop' };
+const serializer = new XMLSerializer();
+const referenceLimit = 15 * 1024 * 1024;
+
+async function checkDrawable({ root, viewBox }) {
+  const copy = root.cloneNode(true);
+  const scale = Math.max(viewBox[2], viewBox[3]);
+  copy.setAttribute('width', Math.max(1, Math.round(viewBox[2] / scale * 512)));
+  copy.setAttribute('height', Math.max(1, Math.round(viewBox[3] / scale * 512)));
+  let pixels;
+  try {
+    const preview = await renderAsync(serializer.serializeToString(copy));
+    pixels = preview.pixels;
+  } catch (cause) {
+    throw new Error('SVG 渲染失败，无法保存成品。', { cause });
+  }
+  for (let i = 3; i < pixels.length; i += 4) {
+    if (pixels[i]) return;
+  }
+  throw new Error('SVG 渲染结果为空白，无法保存成品。');
+}
 
 async function writeJson(file, data) {
   const staged = file + '.' + randomUUID() + '.tmp';
@@ -12,9 +34,10 @@ async function writeJson(file, data) {
 }
 
 class Projects {
-  constructor(folder, resources) {
+  constructor(folder, resources, decodeImage) {
     this.folder = folder;
     this.resources = resources;
+    this.decodeImage = decodeImage;
   }
 
   directory(id) {
@@ -40,6 +63,41 @@ class Projects {
     return project;
   }
 
+  async copyProjectsTo(folder) {
+    const projects = await this.list();
+    for (const { id } of projects) {
+      const exists = await fs.lstat(path.join(folder, id)).then(() => true, error => {
+        if (error.code === 'ENOENT') return false;
+        throw error;
+      });
+      if (exists) throw new Error('该目录已有同一项目。请选择「仅切换」或使用其他目录。');
+    }
+    const staging = await fs.mkdtemp(path.join(folder, '.inkframe-migration-'));
+    const copied = [];
+    try {
+      for (const { id } of projects) {
+        await fs.cp(this.directory(id), path.join(staging, id), {
+          recursive: true, force: false, errorOnExist: true,
+          filter: async source => {
+            if ((await fs.lstat(source)).isSymbolicLink()) throw new Error('项目中存在链接文件，无法复制项目。');
+            return true;
+          },
+        });
+      }
+      for (const { id } of projects) {
+        const target = path.join(folder, id);
+        await fs.rename(path.join(staging, id), target);
+        copied.push(target);
+      }
+    } catch (error) {
+      for (const target of copied) await fs.rm(target, { recursive: true, force: true });
+      throw error;
+    } finally {
+      await fs.rm(staging, { recursive: true, force: true });
+    }
+    return copied;
+  }
+
   async create(type, name) {
     if (!Object.hasOwn(skills, type)) throw new Error('项目类型无效。');
     if (typeof name !== 'string' || !name.trim()) throw new Error('请输入项目名称。');
@@ -49,25 +107,25 @@ class Projects {
   }
 
   async importReference(project, file) {
-    const extensions = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' };
-    const extension = path.extname(file).toLowerCase();
-    if (!Object.hasOwn(extensions, extension)) throw new Error('请选择 PNG、JPEG 或 WebP 参考图。');
     const info = await fs.stat(file);
     if (!info.isFile() || !info.size) throw new Error('请选择有效的图片文件。');
-    if (info.size > 15 * 1024 * 1024) throw new Error('参考图超过 15 MB。');
-    const header = Buffer.alloc(12);
-    const input = await fs.open(file, 'r');
-    try { await input.read(header); } finally { await input.close(); }
-    const mime = extensions[extension];
-    const matches = mime === 'image/png' ? header.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
-      : mime === 'image/jpeg' ? header.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'))
-      : header.toString('ascii', 0, 4) === 'RIFF' && header.toString('ascii', 8, 12) === 'WEBP';
-    if (!matches) throw new Error('图片内容与文件格式不符。');
-    const reference = { file: randomUUID() + extension, name: path.basename(file), mime: extensions[extension] };
+    if (info.size > referenceLimit) throw new Error('参考图超过 15 MB。');
+    const data = await fs.readFile(file);
+    if (data.length > referenceLimit) throw new Error('参考图超过 15 MB。');
+    const format = data.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) ? ['.png', 'image/png']
+      : data.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex')) ? ['.jpg', 'image/jpeg']
+      : data.toString('ascii', 0, 4) === 'RIFF' && data.toString('ascii', 8, 12) === 'WEBP' ? ['.webp', 'image/webp']
+      : null;
+    if (!format) throw new Error('请选择 PNG、JPEG 或 WebP 参考图。');
+    const [extension, mime] = format;
+    if (this.decodeImage && !await this.decodeImage(data.toString('base64'), mime)) {
+      throw new Error('参考图无法解码，请检查图片是否完整。');
+    }
+    const reference = { file: randomUUID() + extension, name: path.basename(file), mime };
     if (project.versions[0]) reference.importedAtVersion = project.versions[0].id;
     const folder = path.join(this.directory(project.id), 'references');
     await fs.mkdir(folder, { recursive: true });
-    await fs.copyFile(file, path.join(folder, reference.file));
+    await fs.writeFile(path.join(folder, reference.file), data);
     for (const version of project.versions) {
       if (!Object.hasOwn(version, 'reference')) version.reference = project.reference;
     }
@@ -104,7 +162,7 @@ class Projects {
   async snapshot(project, source, details, layer, startedAt) {
     const info = await fs.lstat(source);
     if (!info.isFile() || info.size > 8 * 1024 * 1024) throw new Error('请输出 8 MB 以内的 SVG 文件。');
-    const svg = await fs.readFile(source, 'utf8');
+    const svg = (await fs.readFile(source, 'utf8')).replace(/^\uFEFF/, '');
     const result = readSvg(svg);
     if (layer) {
       const base = project.versions.find(version => version.id === details.parent);
@@ -114,6 +172,10 @@ class Projects {
     }
     const { layers } = result;
     if (startedAt !== undefined && project.type === 'expression' && (!layer || layer === 'skin-base')) checkSkinBase(result);
+    await checkDrawable(result);
+    if (this.decodeImage && !await this.decodeImage(Buffer.from(previewSvg(result) ?? svg).toString('base64'), 'image/svg+xml')) {
+      throw new Error('成品无法在画布中解码，未保存新版本。');
+    }
     const version = { id: randomUUID(), number: project.versions.length + 1, date: new Date().toISOString(), ...details };
     const file = this.versionPath(project, version);
     await fs.mkdir(path.dirname(file), { recursive: true });
@@ -144,7 +206,7 @@ class Projects {
         .map(node => [node.getAttribute('id'), node]));
       for (const layer of layers) layer.children = layerDetails(groups.get(layer.id), layer.id);
     }
-    return { reference, svg, layers, viewBox: info?.viewBox ?? null };
+    return { reference, svg, layers, viewBox: info?.viewBox ?? null, preview: info && previewSvg(info) };
   }
 
   async export(project, versionId, target, layer) {

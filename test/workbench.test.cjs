@@ -73,6 +73,25 @@ test('SVG selection retains the original coordinates and validates native geomet
   }
 });
 
+test('drawing delivery accepts UTF-8 BOM and sizes viewBox-only previews without rewriting the artwork', async t => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'inkframe-delivery-'));
+  t.after(() => fs.rm(folder, { recursive: true, force: true }));
+  const projects = new Projects(folder, resources);
+  const project = await projects.create('prop', '道具');
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-5 2 30 40">'
+    + '<g id="body"><rect width="20" height="20"/></g></svg>';
+  const file = path.join(folder, 'drawing.svg');
+  await fs.writeFile(file, '\uFEFF' + svg.replace('id="body"', 'id="body" opacity="0"'));
+  await assert.rejects(projects.snapshot(project, file, {}), /渲染结果为空白/);
+  assert.equal((await projects.get(project.id)).versions.length, 0);
+  await fs.writeFile(file, '\uFEFF' + svg);
+  const next = await projects.snapshot(project, file, {});
+  const view = await projects.view(next, next.versions[0].id);
+  assert.equal(view.svg, svg);
+  assert.match(view.preview, /width="30" height="40"/);
+  assert.deepEqual(readSvg(view.preview).viewBox, [-5, 2, 30, 40]);
+});
+
 test('projects stage the corresponding Skill and preserve earlier versions', async t => {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'inkframe-test-'));
   t.after(() => fs.rm(folder, { recursive: true, force: true }));

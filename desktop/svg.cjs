@@ -37,7 +37,7 @@ function readSvg(source) {
   }
   if (/<!DOCTYPE|<!ENTITY/i.test(source)) throw new Error('SVG 不能包含外部文档定义。');
   const document = new DOMParser({ onError(level, message) { throw new Error('SVG 语法错误: ' + message); } })
-    .parseFromString(source, 'image/svg+xml');
+    .parseFromString(source.replace(/^\uFEFF/, ''), 'image/svg+xml');
   const root = document.documentElement;
   if (root?.localName !== 'svg' || root.namespaceURI !== svgNs) throw new Error('缺少原生 SVG 根元素。');
   const viewBox = root.getAttribute('viewBox')?.trim().split(/[\s,]+/).map(Number);
@@ -88,6 +88,18 @@ function readSvg(source) {
   }
   if (!layers.length || !geometry) throw new Error('SVG 需要至少一个带有图形的对象图层。');
   return { root, layers, viewBox };
+}
+
+function previewSvg({ root, viewBox }) {
+  const size = /^(?:\d+(?:\.\d+)?|\.\d+)(?:px)?$/i;
+  if (['width', 'height'].every(name => {
+    const value = root.getAttribute(name)?.trim();
+    return size.test(value) && Number.parseFloat(value) > 0;
+  })) return null;
+  const copy = root.cloneNode(true);
+  copy.setAttribute('width', viewBox[2]);
+  copy.setAttribute('height', viewBox[3]);
+  return new XMLSerializer().serializeToString(copy);
 }
 
 function selectLayers(root, keep) {
@@ -148,4 +160,4 @@ function checkSkinBase({ root, viewBox }) {
   }
 }
 
-module.exports = { readSvg, layerDetails, selectLayers, checkLayerEdit, checkSkinBase };
+module.exports = { readSvg, previewSvg, layerDetails, selectLayers, checkLayerEdit, checkSkinBase };

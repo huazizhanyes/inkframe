@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowUpRight, Check, CircleAlert, RefreshCw, Search, Server, Terminal, X } from 'lucide-react';
+import { ArrowUpRight, Check, CircleAlert, FolderOpen, RefreshCw, Search, Server, Terminal, X } from 'lucide-react';
 
 export const defaultModels = ['gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.2-astra'];
 const labels = {
@@ -74,6 +74,7 @@ function RelayForm({ provider, disabled, pending, connect, cancel }) {
 
 export function Settings({
   status, models, modelError, visible, toggleModel, resetModels, tab, setTab, pending, busy, refreshing, download, setup, connect, verify, refresh,
+  projectFolder, changeProjectFolder, managing,
 }) {
   const provider = status.provider ?? {};
   const active = provider.kind ?? 'local';
@@ -104,8 +105,15 @@ export function Settings({
     <div className="settings-tabs segmented" aria-label="设置页面">
       <button aria-pressed={tab === 'connection'} onClick={() => setTab('connection')}>连接</button>
       <button aria-pressed={tab === 'models'} onClick={() => setTab('models')}>模型</button>
+      <button aria-pressed={tab === 'storage'} onClick={() => setTab('storage')}>存储</button>
     </div>
-    {tab === 'connection' ? <>
+    {tab === 'storage' ? <div className="storage-settings">
+      <label className="field">项目存储位置<input readOnly value={projectFolder} spellCheck={false}/></label>
+      <p className="muted">参考图、分层 SVG、历史版本和动态稿都保存在这里。</p>
+      <button className="button primary" disabled={!projectFolder || pending || busy || managing} onClick={changeProjectFolder}>
+        <FolderOpen size={15}/>{managing ? '正在处理…' : '选择文件夹'}
+      </button>
+    </div> : tab === 'connection' ? <>
       <div className={'connection-card' + (ready ? ' ready' : '')} role="status">
         <span className="connection-icon"><StatusIcon size={20}/></span>
         <div>

@@ -36,6 +36,7 @@ let switching;
 let connectionIssue;
 let importing = false;
 let finalizing = false;
+let managingProjects = false;
 let active;
 let login;
 const threads = new Set();
@@ -151,7 +152,7 @@ async function status() {
 }
 
 async function verifyConnection(requestedModel) {
-  if (active || installation || switching || login) throw new Error('请等待当前任务或登录结束。');
+  if (active || installation || switching || login || managingProjects) throw new Error('请等待当前任务或登录结束。');
   switching = (async () => {
     const server = await connect();
     const { missing, fingerprint, model } = await inspectConnection(server);
@@ -178,7 +179,7 @@ async function availableModels(server, profile = currentProfile()) {
 }
 
 async function switchProvider({ kind, baseUrl, key, model }) {
-  if (active || installation || switching || login) throw new Error('请等待当前任务或登录结束。');
+  if (active || installation || switching || login || managingProjects) throw new Error('请等待当前任务或登录结束。');
   if (!['local', 'relay'].includes(kind)) throw new Error('供应商类型无效。');
   switching = (async () => {
     await connection?.catch(() => {});
@@ -283,6 +284,17 @@ async function finish(task, status, message) {
   } catch (error) {
     status = 'failed';
     message = error.code === 'ENOENT' ? (task.motion ? 'Codex 没有交付新的动作图层，可以重试。' : 'Codex 没有产出 result.svg。上一版本仍可使用。') : error.message;
+    if (!task.motion && task.stage) {
+      const file = path.join(task.stage.cwd, 'result.svg');
+      const info = await fs.lstat(file).catch(() => null);
+      if (info?.isFile() && info.size <= 8 * 1024 * 1024) {
+        const folder = path.join(projects.directory(task.project.id), 'recovery');
+        const saved = await fs.mkdir(folder, { recursive: true })
+          .then(() => fs.copyFile(file, path.join(folder, path.basename(task.stage.cwd) + '.svg')))
+          .then(() => true, () => false);
+        if (saved) message += ' 候选稿已保留在项目的 recovery 文件夹。';
+      }
+    }
   } finally {
     const elapsedMs = project?.versions[0].elapsedMs ?? Math.max(0, Date.now() - task.startedAt);
     if (task.stage) await fs.rm(task.stage.cwd, { recursive: true, force: true }).catch(() => {});
@@ -296,7 +308,7 @@ async function finish(task, status, message) {
 }
 
 async function run({ id, version, model, prompt, layer, branch = false, fresh = false }, motionOptions) {
-  if (active || installation || switching || importing || finalizing) throw new Error('请等待当前操作完成。');
+  if (active || installation || switching || importing || finalizing || managingProjects) throw new Error('请等待当前操作完成。');
   if (typeof prompt !== 'string' || prompt.length > 12000 || typeof model !== 'string') throw new Error('任务参数无效。');
   const task = { model, prompt: prompt.trim(), startedAt: Date.now(), kind: motionOptions ? 'motion' : 'drawing' };
   active = task;
@@ -411,7 +423,7 @@ async function drawingInput(task, expression, layer, branch, fresh, created) {
         expression && expressionScope,
         skinRule,
         task.stage.base && (branch || fresh || created) && selectedHistory(task.project, task.stage.base),
-        '把最终 SVG 写到当前目录 result.svg。所有可见对象采用顶层 g 和稳定 ID，带 inkscape:label 或 aria-label。禁止 style、外部引用、脚本和滤镜。软件会从原生分组生成清单和预览，额外的 HTML、PNG 和拆层资源无需输出。',
+        '把最终 SVG 写到当前目录 result.svg，使用无 BOM 的 UTF-8。根元素应带正数 width、height 和 viewBox。交付前检查 SVG 语法、图层和可见性。所有可见对象采用顶层 g 和稳定 ID，带 inkscape:label 或 aria-label。禁止 style、外部引用、脚本和滤镜。软件会从原生分组生成清单和预览，额外的 HTML、PNG 和拆层资源无需输出。',
         !task.layer && task.project.type !== 'prop' && '在对象内部，对可独立查看的语义部件使用带标签的子 g，例如眼白、虹膜、高光，或树冠、树干。保持整体对象分组和绘制顺序，避免把零碎笔触各自建组。',
         expression && (!task.stage.base || smallBase)
           ? '这次是小型表情。直接在最终回复的单个 svg 代码块中交付完整 SVG，无需运行命令，软件会验证并保存。附图和下方基线已由软件提供。'
@@ -442,6 +454,68 @@ function register(name, action) {
     }
     return action(arg);
   });
+}
+
+function decodeImage(base64, mime) {
+  const source = JSON.stringify('data:' + mime + ';base64,' + base64);
+  return window.webContents.executeJavaScriptInIsolatedWorld(1001, [{ code: `
+    (async () => {
+      const image = new Image();
+      image.src = ${source};
+      try {
+        await image.decode();
+        return image.naturalWidth > 0 && image.naturalHeight > 0;
+      } catch { return false; }
+    })()
+  ` }]);
+}
+
+function manageProjects(action) {
+  return async arg => {
+    if (active || importing || finalizing || managingProjects || switching || installation) throw new Error('请等待当前操作完成。');
+    managingProjects = true;
+    try { return await action(arg); }
+    finally { managingProjects = false; }
+  };
+}
+
+async function chooseProjectFolder() {
+  const selection = await dialog.showOpenDialog(window, {
+    title: '选择项目存储目录', defaultPath: projects.folder, properties: ['openDirectory', 'createDirectory'],
+  });
+  if (selection.canceled || !selection.filePaths.length) return null;
+  const folder = await fs.realpath(selection.filePaths[0]);
+  const current = await fs.realpath(projects.folder).catch(() => path.resolve(projects.folder));
+  const relative = path.relative(current, folder);
+  if (!relative) return null;
+  if (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep)) {
+    throw new Error('请选择当前项目目录以外的文件夹。');
+  }
+  const list = await projects.list().catch(() => null);
+  const canCopy = !!list?.length;
+  const detail = list === null ? '\n\n原目录无法读取，可以直接切换。'
+    : canCopy ? '\n\n可把当前项目复制过去，原目录中的项目文件会保留。' : '';
+  const { response } = await dialog.showMessageBox(window, {
+    type: 'question', title: '更改项目存储位置', message: '切换到此文件夹？',
+    detail: folder + detail,
+    buttons: canCopy ? ['复制项目并切换', '仅切换', '取消'] : ['切换', '取消'],
+    defaultId: 0, cancelId: canCopy ? 2 : 1,
+  });
+  if (response === (canCopy ? 2 : 1)) return null;
+  const next = new Projects(folder, resources, decodeImage);
+  const copied = canCopy && response === 0 ? await projects.copyProjectsTo(folder) : [];
+  try {
+    const items = await next.list();
+    const nextSettings = { ...settings, projectsFolder: folder };
+    await writeJson(config, nextSettings);
+    settings = nextSettings;
+    projects = next;
+    motions = new MotionProjects(projects);
+    return { folder, items };
+  } catch (error) {
+    for (const target of copied) await fs.rm(target, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 function showWindow() {
@@ -479,7 +553,7 @@ else {
     config = path.join(home, 'settings.json');
     await fs.mkdir(runtime, { recursive: true });
     settings = await fs.readFile(config, 'utf8').then(JSON.parse).catch(() => ({}));
-    projects = new Projects(path.join(home, 'projects'), resources);
+    projects = new Projects(settings.projectsFolder || path.join(home, 'projects'), resources, decodeImage);
     motions = new MotionProjects(projects);
     register('status', async () => ({ ...await status(), automaticInstall: process.platform === 'win32' }));
     register('github', () => shell.openExternal(repositoryUrl));
@@ -504,7 +578,7 @@ else {
     register('provider-site', () => shell.openExternal(recommendedUrl));
     register('cli-install-guide', () => shell.openExternal('https://developers.openai.com/codex/cli/'));
     register('install', async () => {
-      if (active || switching) throw new Error('请等待当前操作完成。');
+      if (active || switching || managingProjects) throw new Error('请等待当前操作完成。');
       if (!installation) installation = (async () => {
         const installed = await installCli(runtime, progress => publish({ kind: 'download', ...progress }));
         settings.executable = installed.file;
@@ -516,7 +590,7 @@ else {
       return installation;
     });
     register('pick-cli', async () => {
-      if (active || installation || switching) throw new Error('请等待当前操作完成。');
+      if (active || installation || switching || managingProjects) throw new Error('请等待当前操作完成。');
       const chosen = await dialog.showOpenDialog(window, {
         properties: ['openFile'],
         ...(process.platform === 'win32' && { filters: [{ name: 'Codex CLI', extensions: ['exe'] }] }),
@@ -525,7 +599,7 @@ else {
       const file = chosen.filePaths[0];
       const located = await locateCli(runtime, file);
       if (located?.file !== file) throw new Error('请选择可用的 Codex CLI。');
-      if (active || installation || switching) throw new Error('请等待当前操作完成。');
+      if (active || installation || switching || managingProjects) throw new Error('请等待当前操作完成。');
       settings.executable = file;
       await writeJson(config, settings);
       await connection?.catch(() => {});
@@ -547,10 +621,24 @@ else {
       login = null;
     });
     register('projects', () => projects.list());
-    register('demo', () => projects.demo());
-    register('create', ({ type, name }) => projects.create(type, name));
+    register('project-folder', () => projects.folder);
+    register('project-folder-pick', manageProjects(chooseProjectFolder));
+    register('project-remove', manageProjects(async ({ id }) => {
+      const project = await projects.get(id);
+      const drafts = await motions.list(id);
+      const { response } = await dialog.showMessageBox(window, {
+        type: 'warning', title: '移除项目', message: '将「' + project.name + '」移到回收站？',
+        detail: '包含 ' + project.versions.length + ' 个绘制版本和 ' + drafts.length + ' 个动态稿。',
+        buttons: ['移到回收站', '取消'], defaultId: 1, cancelId: 1,
+      });
+      if (response !== 0) return false;
+      await shell.trashItem(projects.directory(id));
+      return true;
+    }));
+    register('demo', manageProjects(() => projects.demo()));
+    register('create', manageProjects(({ type, name }) => projects.create(type, name)));
     register('reference', async ({ id, file }) => {
-      if (active || importing || finalizing) throw new Error('请等待当前操作完成。');
+      if (active || importing || finalizing || managingProjects) throw new Error('请等待当前操作完成。');
       importing = true;
       try {
         const project = await projects.get(id);
@@ -579,11 +667,10 @@ else {
       run({ id, version, model, layer, prompt, fresh }, { blink, draftId }));
     register('motion-preview', ({ id, draft }) => motions.preview(id, draft));
     register('motion-save', ({ id, draft, name }) => {
-      if (active) throw new Error('请等待当前任务完成。');
+      if (active || managingProjects) throw new Error('请等待当前任务完成。');
       return motions.save(id, draft, name);
     });
-    register('motion-remove', async ({ id, draft }) => {
-      if (active) throw new Error('请等待当前任务完成。');
+    register('motion-remove', manageProjects(async ({ id, draft }) => {
       const { response } = await dialog.showMessageBox(window, {
         type: 'question', message: '删除这个动态稿？', buttons: ['删除', '取消'], defaultId: 1, cancelId: 1,
       });
@@ -591,12 +678,12 @@ else {
       if (active) throw new Error('请等待当前任务完成。');
       await motions.remove(id, draft);
       return true;
-    });
+    }));
     register('motion-export', async ({ id, draft, format }) => {
       if (!Object.hasOwn(motionFormats, format)) throw new Error('导出格式无效。');
       const exportFile = await motions.prepareExport(id, draft, format);
       const destination = await dialog.showSaveDialog(window, {
-        defaultPath: exportFile.filename + '.' + exportFile.extension,
+        defaultPath: path.join(projects.folder, exportFile.filename + '.' + exportFile.extension),
         filters: [{ name: exportFile.label, extensions: [exportFile.extension] }],
       });
       if (destination.canceled || !destination.filePath) return false;
@@ -606,20 +693,21 @@ else {
       return true;
     });
     register('finalize', async ({ id, version }) => {
-      if (active || importing || finalizing) throw new Error('请等待当前操作完成。');
+      if (active || importing || finalizing || managingProjects) throw new Error('请等待当前操作完成。');
       finalizing = true;
       try { return await projects.setFinal(await projects.get(id), version); }
       finally { finalizing = false; }
     });
     register('export', async ({ id, version, layer }) => {
-      const project = await projects.get(id);
+      const store = projects;
+      const project = await store.get(id);
       const safeName = project.name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
       const destination = await dialog.showSaveDialog(window, {
-        defaultPath: safeName + (layer ? '-' + layer.replace(/:/g, '-') : '') + '.svg',
+        defaultPath: path.join(store.folder, safeName + (layer ? '-' + layer.replace(/:/g, '-') : '') + '.svg'),
         filters: [{ name: 'SVG', extensions: ['svg'] }],
       });
       if (destination.canceled || !destination.filePath) return false;
-      await projects.export(project, version, destination.filePath, layer);
+      await store.export(project, version, destination.filePath, layer);
       return true;
     });
     register('run', args => run(args));

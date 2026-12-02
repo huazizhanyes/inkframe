@@ -38,9 +38,13 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .section-title span { display: flex; align-items: center; gap: 7px; }
 .icon-btn { width: 29px; height: 29px; display: inline-grid; place-items: center; border-radius: 5px; padding: 0; flex: none; color: #536054; }
 .project-list { display: grid; gap: 3px; max-height: 45%; overflow: auto; margin: 5px 0 16px; }
-.project { display: flex; align-items: center; text-align: left; gap: 10px; min-width: 0; padding: 8px; border-radius: 6px; }
-.project:hover, .versions button:hover { background: var(--hover); }
-.project.active { background: var(--tint); color: #214f3a; font-weight: 650; }
+.project-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; border-radius: 6px; padding-right: 4px; }
+.project { display: flex; align-items: center; text-align: left; gap: 10px; min-width: 0; padding: 8px; }
+.project-row:hover, .versions button:hover { background: var(--hover); }
+.project-row.active { background: var(--tint); color: #214f3a; font-weight: 650; }
+.project-row > .icon-btn { opacity: 0; }
+.project-row:hover > .icon-btn, .project-row:focus-within > .icon-btn, .project-row.active > .icon-btn { opacity: 1; }
+.project-row > .icon-btn:hover { color: #9c3d2c; }
 .project-icon { width: 30px; height: 30px; flex: none; display: grid; place-items: center; border-radius: 6px; background: #f4e7d3; color: #795529; }
 .project-icon.scene { background: #dae9e9; color: #356362; }
 .project-icon.prop { background: #e8e5f1; color: #5c4b77; }
@@ -144,6 +148,9 @@ textarea:focus-visible { outline: none; }
 .field input { border: 1px solid var(--line); border-radius: 5px; height: 35px; padding: 0 8px; }
 .modal-actions { display: flex; justify-content: flex-end; margin-top: 14px; }
 .settings-tabs { width: max-content; margin-bottom: 12px; }
+.storage-settings { display: grid; gap: 10px; }
+.storage-settings p { margin: 0; }
+.storage-settings .button { justify-self: start; }
 .connection-card, .relay-recommendation { display: flex; align-items: flex-start; gap: 12px; padding: 14px; border: 1px solid #dce2d9; border-radius: 8px; background: #f4f5ef; }
 .connection-card.ready, .relay-recommendation { background: #edf5ee; border-color: #cbded0; }
 .connection-icon { flex: none; display: grid; place-items: center; width: 34px; height: 34px; border-radius: 7px; background: #e8ede5; color: var(--green); }
@@ -202,7 +209,7 @@ textarea:focus-visible { outline: none; }
 }
 [data-theme="dark"] :is(.button, .type-options button):hover:not(:disabled),
 [data-theme="dark"] :is(.versions button.chosen, .layer-row:hover) { background: var(--hover); }
-[data-theme="dark"] :is(.project.active, .layer-row.selected, .type-options button[aria-pressed=true]) {
+[data-theme="dark"] :is(.project-row.active, .layer-row.selected, .type-options button[aria-pressed=true]) {
   color: var(--green);
   background: var(--tint);
   border-color: #435b4c;

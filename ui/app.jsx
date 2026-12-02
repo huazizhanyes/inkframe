@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ArrowUp, ArrowUpCircle, Box, Check, ChevronDown, ChevronRight, CircleHelp, Clock3, Download, Eye, EyeOff, Film, Focus, FolderOpen, GitBranch, Github, History, ImagePlus, Layers3, Maximize, Minus, Moon, Mountain, Plus, Settings2, Smile, Sparkles, Square, Sun, X } from 'lucide-react';
+import { ArrowUp, ArrowUpCircle, Box, Check, ChevronDown, ChevronRight, CircleAlert, CircleHelp, Clock3, Download, Eye, EyeOff, Film, Focus, FolderOpen, GitBranch, Github, History, ImagePlus, Layers3, Maximize, Minus, Moon, Mountain, Plus, Settings2, Smile, Sparkles, Square, Sun, Trash2, X } from 'lucide-react';
 import { Settings, defaultModels, modelLabel } from './settings.jsx';
 import { MotionEditor } from './motion.jsx';
 import './style.css';
@@ -46,6 +46,7 @@ function Artboard({ view, mode, zoom, changeZoom, hidden, selected, solo, resetK
   const [offset, setOffset] = useState([0, 0]);
   const [dragging, setDragging] = useState(false);
   const [panning, setPanning] = useState(false);
+  const [failedPreview, setFailedPreview] = useState(null);
   const grab = useRef(null);
   const board = useRef(null);
   const dragDepth = useRef(0);
@@ -86,8 +87,9 @@ function Artboard({ view, mode, zoom, changeZoom, hidden, selected, solo, resetK
   }, [changeZoom]);
   const svg = useMemo(() => {
     if (!view.svg) return null;
-    if (!solo && !hidden.length) return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(view.svg);
-    const root = new DOMParser().parseFromString(view.svg, 'image/svg+xml').documentElement;
+    const source = view.preview ?? view.svg;
+    if (!solo && !hidden.length) return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(source);
+    const root = new DOMParser().parseFromString(source, 'image/svg+xml').documentElement;
     const layers = new Set(view.layers.map(item => item.id));
     const hiddenKeys = new Set(hidden);
     function hideDetails(parent, prefix) {
@@ -144,8 +146,10 @@ function Artboard({ view, mode, zoom, changeZoom, hidden, selected, solo, resetK
     onPointerUp={endPan} onPointerCancel={endPan} onLostPointerCapture={endPan}>
     {panes.map(([label, src]) => <div className="canvas-pane" key={label}>
       {mode === 'compare' && <span className="canvas-label">{label}</span>}
-      {src ? <div className="paper" style={{ transform: 'translate(' + offset[0] + 'px,' + offset[1] + 'px) scale(' + zoom / 100 + ')' }}>
-        <img src={src} alt={label} draggable={false}/>
+      {src && label === '分层 SVG' && src === failedPreview
+        ? <div className="canvas-empty" role="alert"><CircleAlert size={24}/><strong>成品预览加载失败</strong></div>
+        : src ? <div className="paper" style={{ transform: 'translate(' + offset[0] + 'px,' + offset[1] + 'px) scale(' + zoom / 100 + ')' }}>
+        <img src={src} alt={label} draggable={false} onError={label === '分层 SVG' ? () => setFailedPreview(src) : undefined}/>
       </div> : <div className="canvas-empty"><ImagePlus size={27}/><strong>{label === '参考图' ? '拖入参考图' : '还没有绘制版本'}</strong>
         {label === '参考图' && <button className="button" disabled={!canImport} onClick={choose}>导入参考图</button>}</div>}
     </div>)}
@@ -201,6 +205,8 @@ function LayerRows({ layers, selected, hidden, solo, expanded, toggleExpanded, t
 
 function App() {
   const [items, setItems] = useState([]);
+  const [projectFolder, setProjectFolder] = useState('');
+  const [managing, setManaging] = useState(false);
   const [projectId, setProjectId] = useState('');
   const project = items.find(item => item.id === projectId);
   const [version, setVersion] = useState('');
@@ -260,8 +266,8 @@ function App() {
   }
 
   function showProject(next) {
-    setProjectId(next.id);
-    showVersion(next.versions[0]?.id ?? '');
+    setProjectId(next?.id ?? '');
+    showVersion(next?.versions[0]?.id ?? '');
     setZoom(100);
   }
   function showVersion(id) {
@@ -298,10 +304,16 @@ function App() {
   }
 
   useEffect(() => {
+    api['project-folder']().then(setProjectFolder).catch(error => notify(readableError(error), true));
     (async () => {
       const existing = await api.projects();
       if (existing.length) { setItems(existing); showProject(existing[0]); }
-      else { const demo = await api.demo(); saveProject(demo); showProject(demo); }
+      else if (!localStorage.getItem('inkframe.opened')) {
+        const demo = await api.demo();
+        saveProject(demo);
+        showProject(demo);
+      }
+      localStorage.setItem('inkframe.opened', 'true');
     })().catch(error => notify(readableError(error), true));
     refresh();
     return api.events(event => {
@@ -330,18 +342,18 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (!projectId) return;
-    let current = true;
     setView({});
     setHidden([]);
     setExpanded(new Set());
     setSelected('');
     setSolo(false);
     setResetKey(key => key + 1);
+    if (!projectId) return;
+    let current = true;
     api.view({ id: projectId, version }).then(next => { if (current) setView(next); })
       .catch(error => { if (current) notify(readableError(error), true); });
     return () => { current = false; };
-  }, [projectId, version, project?.reference?.file]);
+  }, [projectId, version, project?.reference?.file, projectFolder]);
   useEffect(() => { localStorage.setItem('inkframe.modelPreferences', JSON.stringify(preferences)); }, [preferences]);
   useEffect(() => {
     if (!projectId || project?.type !== 'expression' || motionOpen) return;
@@ -364,6 +376,31 @@ function App() {
 
   async function attempt(action) {
     try { return await action(); } catch (error) { notify(readableError(error), true); }
+  }
+  async function changeProjectFolder() {
+    setManaging(true);
+    try {
+      await attempt(async () => {
+        const result = await api['project-folder-pick']();
+        if (!result) return;
+        setProjectFolder(result.folder);
+        setItems(result.items);
+        showProject(result.items.find(item => item.id === projectId) ?? result.items[0]);
+        notify('已切换项目存储位置');
+      });
+    } finally { setManaging(false); }
+  }
+  async function removeProject(item) {
+    setManaging(true);
+    try {
+      await attempt(async () => {
+        if (!await api['project-remove']({ id: item.id })) return;
+        const remaining = items.filter(next => next.id !== item.id);
+        setItems(remaining);
+        if (projectId === item.id) showProject(remaining[0]);
+        notify('「' + item.name + '」已移到回收站');
+      });
+    } finally { setManaging(false); }
   }
   async function importReference(file) {
     if (!canImport) return;
@@ -473,12 +510,15 @@ function App() {
 
     <div className="workspace" inert={motionOpen || !!modal}>
       <aside className="sidebar">
-        <div className="section-title"><span>项目</span><IconButton icon={Plus} label="新建项目" disabled={busy || importing} onClick={() => { setName(''); setModal('new'); }}/></div>
+        <div className="section-title"><span>项目</span><IconButton icon={Plus} label="新建项目" disabled={busy || importing || managing} onClick={() => { setName(''); setModal('new'); }}/></div>
         <div className="project-list">{items.map(item => {
           const Icon = types[item.type][1];
-          return <button key={item.id} className={'project ' + (item.id === projectId ? 'active' : '')} onClick={() => showProject(item)} disabled={busy || importing}>
+          return <div key={item.id} className={'project-row ' + (item.id === projectId ? 'active' : '')}>
+            <button className="project" onClick={() => showProject(item)} disabled={busy || importing || managing}>
             <span className={'project-icon ' + item.type}><Icon size={15}/></span><span>{item.name}<small>{types[item.type][0]}{item.demo ? ' · 示例' : ''}</small></span>
-          </button>;
+            </button>
+            <IconButton icon={Trash2} label={'移除项目 ' + item.name} disabled={busy || importing || finalizing || managing} onClick={() => removeProject(item)}/>
+          </div>;
         })}</div>
         <div className="section-title history-title"><span><History size={15}/>版本记录</span></div>
         <div className="versions">{project?.versions.map(item => <button key={item.id} disabled={busy || finalizing} onClick={() => { if (version !== item.id) showVersion(item.id); else setMode('result'); }} className={version === item.id ? 'chosen' : ''}>
@@ -548,6 +588,7 @@ function App() {
         </div> : <div className="run-log">
           <p role="status" className={busy ? 'working' : 'muted'}>{busy && <i/>}
             {busy ? '修改中' : drawingStatus || (activeVersion?.turn ? '已保存新版本' : '暂无绘制记录')}</p>
+          {!busy && draftError && <p className="error-text" role="alert">{draftError}</p>}
         </div>}
         <div className="composer">
           <div className="compose-title"><Sparkles size={15}/><b>{previewOnly ? '历史版本预览' : historical || isFinal ? '基于 v' + activeVersion.number + ' 修改' : '绘制指令'}</b>
@@ -573,10 +614,10 @@ function App() {
       </aside>
     </div>
 
-    {modal && <div className="modal-backdrop" onMouseDown={event => { if (!pending && event.target === event.currentTarget) setModal(''); }}>
+    {modal && <div className="modal-backdrop" onMouseDown={event => { if (!pending && !managing && event.target === event.currentTarget) setModal(''); }}>
       {modal === 'updates' ? <UpdateDialog close={() => setModal('')}/> : <section className={'modal ' + (modal === 'settings' ? 'settings-modal' : '')} role="dialog" aria-modal="true" aria-labelledby="modal-title">
         <div className="modal-title"><h2 id="modal-title">{modal === 'new' ? '新建项目' : settingsTab === 'relay' ? '配置 Codex 中转站' : 'Codex 设置'}</h2>
-          <IconButton icon={X} label="关闭" disabled={pending} onClick={() => settingsTab === 'relay' && modal === 'settings' ? setSettingsTab('connection') : setModal('')}/></div>
+          <IconButton icon={X} label="关闭" disabled={pending || managing} onClick={() => settingsTab === 'relay' && modal === 'settings' ? setSettingsTab('connection') : setModal('')}/></div>
         {modal === 'new' ? <form onSubmit={event => { event.preventDefault(); attempt(async () => {
           const next = await api.create({ name, type }); saveProject(next); showProject(next); setModal('');
         }); }}>
@@ -588,7 +629,8 @@ function App() {
           toggleModel={id => updatePreference({ visible: visible.includes(id) ? visible.filter(value => value !== id) : [...visible, id] })}
           resetModels={() => updatePreference({ visible: undefined, selected: undefined })}
           tab={settingsTab} setTab={setSettingsTab} pending={pending} busy={busy} refreshing={refreshing} download={download}
-          setup={setup} connect={connectProvider} verify={() => api.verify(profile?.model || model || status.configuredModel)} refresh={refresh}/>}
+           setup={setup} connect={connectProvider} verify={() => api.verify(profile?.model || model || status.configuredModel)} refresh={refresh}
+           projectFolder={projectFolder} changeProjectFolder={changeProjectFolder} managing={managing}/>}
       </section>}
     </div>}
     {motionOpen && <MotionEditor project={project} version={version} layers={view.layers ?? []} svg={view.svg} model={model}
