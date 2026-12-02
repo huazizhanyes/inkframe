@@ -10,6 +10,20 @@
 
 ![闪帧Ai画师工作台，左侧是项目与版本，中间是参考图和标注分层的 SVG 对照，右侧是图层列表](docs/screenshots/workbench.png)
 
+## 重绘效果对比
+
+### 场景 · 古代寝室
+
+![古代寝室场景对比，左侧参考图，右侧分层 SVG](docs/screenshots/scene-comparison.jpg)
+
+### 道具 · 金色斧头
+
+![金色斧头道具对比，左侧参考图，右侧分层 SVG](docs/screenshots/prop-comparison.jpg)
+
+### 表情
+
+![表情对比，左侧参考图，右侧分层 SVG](docs/screenshots/expression-comparison.jpg)
+
 ## 1. 连接 Codex
 
 打开右上角「Codex 设置 → 连接」。软件会检测本机 CLI 和凭据。
@@ -56,8 +70,6 @@
 | <img src="ui/assets/appreciation-qr.jpg" alt="微信赞赏码" width="220"> | <img src="https://wechat-qun.hzzy.xyz/community-qr.png" alt="微信交流群二维码" width="220"> |
 
 [直接打开最新群码](https://wechat-qun.hzzy.xyz/community-qr.png)
-
-维护者在微信里生成新群码后，登录[二维码管理后台](https://wechat-qun.hzzy.xyz/admin)，上传并发布新 PNG。发布后在软件的许愿池里点「刷新二维码」确认。换码无需重新打包，二维码的有效期以微信为准。
 
 ## 从源码运行
 
