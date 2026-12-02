@@ -1,0 +1,73 @@
+{
+  "name": "inkframe",
+  "version": "0.1.0",
+  "description": "A layered SVG workbench powered by Codex CLI",
+  "author": "Inkframe contributors",
+  "license": "MIT",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/huazizhanyes/inkframe.git"
+  },
+  "main": "desktop/main.cjs",
+  "scripts": {
+    "start": "npm run build && node start.mjs",
+    "build": "node build.mjs",
+    "test": "node --test test/*.test.cjs",
+    "package": "npm run build && electron-builder --win nsis --publish never",
+    "package:mac": "npm run build && electron-builder --mac dmg --arm64 --x64 --publish never"
+  },
+  "dependencies": {
+    "@resvg/resvg-js": "2.6.2",
+    "@xmldom/xmldom": "0.9.12",
+    "color-string": "1.9.1",
+    "fflate": "0.8.2",
+    "gifenc": "1.0.3",
+    "semver": "7.8.6",
+    "svg-path-bbox": "2.1.0",
+    "svgpath": "2.6.0"
+  },
+  "devDependencies": {
+    "electron": "45.5.0",
+    "electron-builder": "^26.0.0",
+    "esbuild": "^0.25.0",
+    "lucide-react": "^0.468.0",
+    "playwright": "1.62.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "resedit": "1.7.2"
+  },
+  "build": {
+    "appId": "org.inkframe.workbench",
+    "productName": "闪帧Ai画师",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "desktop/**",
+      "build/**",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "resources",
+        "to": "workbench"
+      }
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "resources/branding/icon.ico",
+      "signExecutable": false,
+      "artifactName": "闪帧Ai画师-${version}-Windows-${arch}.${ext}"
+    },
+    "mac": {
+      "category": "public.app-category.graphics-design",
+      "icon": "resources/branding/icon.ico",
+      "artifactName": "闪帧Ai画师-${version}-macOS-${arch}.${ext}"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false
+    }
+  }
+}

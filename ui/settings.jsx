@@ -1,0 +1,161 @@
+import React, { useState } from 'react';
+import { ArrowUpRight, Check, CircleAlert, RefreshCw, Search, Server, Terminal, X } from 'lucide-react';
+
+export const defaultModels = ['gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.2-astra'];
+const labels = {
+  'gpt-6.2-sol': '6.2 Sol',
+  'gpt-6-astra': '6 Astra',
+  'gpt-6.1-sol': '6.1 Sol',
+  'gpt-6.2-astra': '6.2 Astra',
+};
+export const modelLabel = item => labels[item.id] ?? item.name;
+const api = window.workbench;
+const defaultRelay = 'https://sub2api.hzzy.top/';
+
+const connectionStates = {
+  'missing-cli': ['未安装 Codex CLI', '安装官方 CLI，或选择已经下载的 Codex 程序。'],
+  'server-error': ['Codex CLI 启动异常', '重新检测，或更换 Codex CLI 后再试。'],
+  credentials: ['Codex 缺少登录或密钥', '配置中转站，或使用 ChatGPT 账号登录。'],
+  detected: ['已检测到 Codex 配置', '可以直接开始绘制，也可以先验证带图请求。'],
+  ready: ['Codex 可用', '已通过 Codex 带图请求验证。'],
+  unavailable: ['Codex 请求失败', '检查下方原因，再验证连接或更换配置。'],
+};
+
+function normalizedUrl(value) {
+  try {
+    const url = new URL(value);
+    url.pathname = url.pathname.replace(/\/+$/, '') || '/';
+    return url.href;
+  } catch { return ''; }
+}
+
+function RelayForm({ provider, disabled, pending, connect, cancel }) {
+  const recommended = provider.recommendedUrl || defaultRelay;
+  const profile = provider.profiles?.[provider.kind];
+  const [baseUrl, setBaseUrl] = useState(profile?.baseUrl ?? recommended);
+  const [model, setModel] = useState(profile?.model ?? defaultModels[0]);
+  const [key, setKey] = useState('');
+  const [error, setError] = useState('');
+  const address = normalizedUrl(baseUrl);
+  const saved = Object.values(provider.profiles ?? {}).some(item => item.hasKey && item.baseUrl === address);
+
+  async function submit(event) {
+    event.preventDefault();
+    setError('');
+    const result = await connect({ kind: 'relay', baseUrl, key, model });
+    if (result?.error) setError(result.error);
+    else cancel();
+  }
+
+  return <form className="provider-form" onSubmit={submit}>
+    <div className="relay-recommendation">
+      <span className="connection-icon"><Server size={19}/></span>
+      <span><b>HZZY 中转站 <span className="recommendation-tag">推荐</span></b><small>{recommended}</small></span>
+      <button className="button" type="button" onClick={() => api['provider-site']()}>获取密钥<ArrowUpRight size={14}/></button>
+    </div>
+    <label className="field">API 基地址<input required autoFocus value={baseUrl} maxLength={1024} disabled={disabled} type="url"
+      onChange={event => setBaseUrl(event.target.value)} placeholder="https://example.com/v1"/></label>
+    <label className="field">API 密钥<input type="password" autoComplete="off" disabled={disabled} required={!saved}
+      maxLength={4096} value={key} placeholder={saved ? '已保存 · 留空沿用' : '粘贴密钥'} onChange={event => setKey(event.target.value)}/></label>
+    <details className="advanced-connection">
+      <summary>高级设置</summary>
+      <label className="field">验证模型 ID<input type="text" list="relay-models" maxLength={200} disabled={disabled} value={model}
+        onChange={event => setModel(event.target.value)} placeholder="供应商提供的模型 ID"/></label>
+      <datalist id="relay-models">{defaultModels.map(id => <option value={id} key={id}/>)}</datalist>
+    </details>
+    <p className="privacy-note">可填其他中转站的 API 基地址。验证会通过 Codex 发送内置样例图，可能产生少量用量。</p>
+    {error && <p className="error-text" role="alert">{error}</p>}
+    <div className="modal-actions">
+      <button className="button" type="button" onClick={cancel} disabled={pending}>取消</button>
+      <button className="button primary" disabled={disabled || !model.trim()}><Check size={15}/>{pending ? '正在验证…' : '验证并启用'}</button>
+    </div>
+  </form>;
+}
+
+export function Settings({
+  status, models, modelError, visible, toggleModel, resetModels, tab, setTab, pending, busy, refreshing, download, setup, connect, verify, refresh,
+}) {
+  const provider = status.provider ?? {};
+  const active = provider.kind ?? 'local';
+  const profile = provider.profiles?.[active];
+  const [query, setQuery] = useState('');
+  const [issue, setIssue] = useState('');
+  const disabled = pending || busy || refreshing;
+  const activeLabel = active === 'local' ? '本机 Codex' : active === 'recommended' ? 'HZZY 中转站' : '自定义中转站';
+  const filtered = models.filter(item => (modelLabel(item) + ' ' + item.id).toLowerCase().includes(query.trim().toLowerCase()));
+  const unavailable = visible.filter(id => !models.some(item => item.id === id));
+  const state = status.state;
+  const ready = state === 'ready';
+  const [heading, description] = connectionStates[state] ?? ['正在检测 Codex', '正在检查本机 Codex CLI 和凭据。'];
+  const canVerify = ['detected', 'ready', 'unavailable'].includes(state);
+  const canConfigure = !!status.cli && (state !== 'server-error' || !!profile);
+  const StatusIcon = ready ? Check : state === 'unavailable' || state === 'server-error' ? CircleAlert : Terminal;
+
+  async function useLocal() {
+    setIssue('');
+    const result = await connect({ kind: 'local' });
+    if (result?.error) setIssue(result.error);
+  }
+
+  if (tab === 'relay') return <RelayForm provider={provider} disabled={disabled} pending={pending} connect={connect}
+    cancel={() => setTab('connection')}/>;
+
+  return <>
+    <div className="settings-tabs segmented" aria-label="设置页面">
+      <button aria-pressed={tab === 'connection'} onClick={() => setTab('connection')}>连接</button>
+      <button aria-pressed={tab === 'models'} onClick={() => setTab('models')}>模型</button>
+    </div>
+    {tab === 'connection' ? <>
+      <div className={'connection-card' + (ready ? ' ready' : '')} role="status">
+        <span className="connection-icon"><StatusIcon size={20}/></span>
+        <div>
+          <h3>{status.loginPending ? '等待完成 ChatGPT 登录' : heading}</h3>
+          <p>{status.loginPending ? '请在浏览器完成登录，返回后会自动检测。' : description}</p>
+          {status.cli && <small>{activeLabel} · CLI {status.cli.version}{ready && status.verifiedModel ? ' · ' + status.verifiedModel : ''}</small>}
+          {profile?.baseUrl && <small>{profile.baseUrl}</small>}
+        </div>
+      </div>
+      {(status.error || issue) && <p className="error-text" role="alert">{status.error || issue}</p>}
+      <div className="connection-actions">
+        {(!status.cli || state === 'server-error') && state && <>
+          <button className="button primary" disabled={disabled} onClick={() => setup(status.automaticInstall ? api.install : api['cli-install-guide'])}>
+            {status.automaticInstall ? download || '安装官方 CLI' : '查看官方安装说明'}
+          </button>
+          <button className="button" disabled={disabled} onClick={() => setup(api['pick-cli'])}>选择程序</button>
+        </>}
+        {canConfigure && !status.loginPending && <button className={'button' + (state === 'credentials' || ready ? ' primary' : '')}
+          disabled={disabled} onClick={() => { setIssue(''); setTab('relay'); }}>{profile || ready ? '更换配置' : '配置中转站'}</button>}
+        {active === 'local' && state === 'credentials' && <button className="button" disabled={disabled}
+          onClick={() => setup(status.loginPending ? api['cancel-login'] : api.login)}>
+          {status.loginPending ? '取消登录' : '使用 ChatGPT 登录'}
+        </button>}
+        {canVerify && <button className={'button' + (ready ? '' : ' primary')} disabled={disabled}
+          title="通过 Codex 发送内置样例图，可能产生少量用量"
+          onClick={() => setup(verify)}><Check size={14}/>{pending ? '正在处理…' : ready ? '重新验证' : '验证连接'}</button>}
+        <button className="button" disabled={disabled || !!status.loginPending} onClick={() => setup(api.redetect)}><RefreshCw size={13}/>重新检测</button>
+        {active !== 'local' && <button className="button" disabled={disabled} onClick={useLocal}>切回本机 Codex</button>}
+      </div>
+      {canVerify && !ready && <p className="privacy-note">验证会通过 Codex 发送内置样例图，可能产生少量用量。</p>}
+    </> : <>
+      <div className="model-tools">
+        <label className="model-search"><Search size={16}/><input aria-label="搜索模型" placeholder="搜索模型名称或 ID" value={query} onChange={event => setQuery(event.target.value)}/>
+          {!!query && <button className="icon-btn" aria-label="清空搜索" onClick={() => setQuery('')}><X size={14}/></button>}
+        </label>
+        <button className="button" disabled={disabled} onClick={() => setup(refresh)}><RefreshCw size={14}/>刷新模型</button>
+      </div>
+      <div className="model-caption"><span>{activeLabel} · {models.length} 个模型 · 已选 {models.filter(item => item.image && visible.includes(item.id)).length} 个</span>
+        <button className="button" onClick={resetModels}>恢复默认</button>
+      </div>
+      {modelError && <p className="error-text">{modelError}</p>}
+      {models.length > 0 && unavailable.length > 0 && <p className="unavailable-models">当前目录缺少 {unavailable.map(id => labels[id] ?? id).join('、')}</p>}
+      <div className="model-list">
+        {filtered.map(item => <label key={item.id} className="model-row">
+          <span><b>{modelLabel(item)}</b><small>{item.id}{item.image ? '' : ' · 仅文本'}</small></span>
+          <input type="checkbox" aria-label={'在工具栏显示 ' + modelLabel(item)} checked={visible.includes(item.id)}
+            disabled={!item.image && !visible.includes(item.id)} onChange={() => toggleModel(item.id)}/>
+        </label>)}
+        {!filtered.length && !modelError && <div className="panel-empty">{query ? '没有匹配的模型' : '暂无模型'}</div>}
+      </div>
+    </>}
+  </>;
+}

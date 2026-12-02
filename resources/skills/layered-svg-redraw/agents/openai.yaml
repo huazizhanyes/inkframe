@@ -1,0 +1,4 @@
+interface:
+  display_name: "分层 SVG 精绘"
+  short_description: "按参考图手工绘制可编辑的分层 SVG，并渲染、对照和检查线条效果"
+  default_prompt: "请使用 $layered-svg-redraw，把我提供的参考图重绘成可编辑的分层 SVG，先看效果，再交付文件。"

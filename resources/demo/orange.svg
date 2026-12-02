@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="510" height="510" viewBox="0 0 510 510">
+  <title>橘子微笑</title>
+  <defs>
+    <linearGradient id="peel" x1="0" y1="0" x2="0.84" y2="1" gradientUnits="objectBoundingBox"><stop stop-color="#ffbf70"/><stop offset="1" stop-color="#f58645"/></linearGradient>
+    <linearGradient id="leaf" x1="0" y1="1" x2="1" y2="0"><stop stop-color="#397456"/><stop offset="1" stop-color="#81a762"/></linearGradient>
+  </defs>
+  <g id="paper" inkscape:groupmode="layer" inkscape:label="背景纸">
+    <rect width="510" height="510" fill="#faf6ea"/>
+  </g>
+  <g id="shadow" inkscape:groupmode="layer" inkscape:label="投影">
+    <ellipse cx="255" cy="420" rx="125" ry="16" fill="#d0a47f" opacity=".23"/>
+    <ellipse cx="255" cy="419" rx="82" ry="10" fill="#bf8d6a" opacity=".21"/>
+  </g>
+  <g id="fruit" inkscape:groupmode="layer" inkscape:label="橘子轮廓">
+    <path d="M253 135c49-13 111 1 143 45 29 40 31 98 12 144-23 56-74 92-148 94-74 2-130-26-158-78-25-47-21-115 12-155 34-41 82-59 139-50Z" fill="url(#peel)" stroke="#623a2a" stroke-width="6" stroke-linejoin="round"/>
+    <path d="M119 253c3-44 37-77 79-88 16-4 23 12 7 18-34 10-59 35-68 70-4 16-20 15-18 0Z" fill="#ffda98" opacity=".64"/>
+    <path d="M177 379c55 32 137 30 180-9" fill="none" stroke="#dc6937" stroke-width="5" stroke-linecap="round" opacity=".52"/>
+    <g fill="#e4773e" opacity=".65"><circle cx="153" cy="343" r="3"/><circle cx="168" cy="351" r="2.6"/><circle cx="161" cy="324" r="2.2"/><circle cx="357" cy="348" r="3"/><circle cx="369" cy="330" r="2.7"/><circle cx="381" cy="342" r="2.2"/></g>
+  </g>
+  <g id="stem" inkscape:groupmode="layer" inkscape:label="果梗与叶子">
+    <path d="M250 152c19-25 16-46 6-62" fill="none" stroke="#633f2c" stroke-width="8" stroke-linecap="round"/>
+    <path d="M264 117c15-46 63-53 92-39-11 38-52 57-92 39Z" fill="url(#leaf)" stroke="#355741" stroke-width="5" stroke-linejoin="round"/>
+    <path d="M274 116c22-14 40-19 62-24" fill="none" stroke="#c1cc85" stroke-width="3" stroke-linecap="round"/>
+  </g>
+  <g id="eye-left" inkscape:groupmode="layer" inkscape:label="左眼">
+    <ellipse cx="197" cy="255" rx="14" ry="19" fill="#4a2d24" transform="rotate(-9 197 255)"/>
+    <ellipse cx="193" cy="250" rx="4" ry="5" fill="#fff4dd"/>
+  </g>
+  <g id="eye-right" inkscape:groupmode="layer" inkscape:label="右眼">
+    <ellipse cx="312" cy="250" rx="14" ry="19" fill="#4a2d24" transform="rotate(8 312 250)"/>
+    <ellipse cx="308" cy="245" rx="4" ry="5" fill="#fff4dd"/>
+  </g>
+  <g id="cheeks" inkscape:groupmode="layer" inkscape:label="腮红">
+    <ellipse cx="170" cy="285" rx="19" ry="9" fill="#df6356" opacity=".65"/>
+    <ellipse cx="339" cy="281" rx="19" ry="9" fill="#df6356" opacity=".65"/>
+  </g>
+  <g id="mouth" inkscape:groupmode="layer" inkscape:label="嘴型">
+    <path d="M224 281c18 11 45 11 62-4-1 20-12 33-29 34-16 1-28-10-33-30Z" fill="#64352c" stroke="#64352c" stroke-width="4" stroke-linejoin="round"/>
+    <path d="M244 304c7-8 19-9 27-4-7 9-18 11-27 4Z" fill="#ed867d"/>
+  </g>
+</svg>

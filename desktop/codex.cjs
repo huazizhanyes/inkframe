@@ -1,0 +1,201 @@
+const { spawn, execFile } = require('node:child_process');
+const { EventEmitter } = require('node:events');
+const { createInterface } = require('node:readline');
+const { promisify } = require('node:util');
+const path = require('node:path');
+const fs = require('node:fs/promises');
+const { createWriteStream } = require('node:fs');
+const { createHash, randomUUID } = require('node:crypto');
+const { Transform, Readable } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
+
+const execute = promisify(execFile);
+const cliVersion = '0.172.0';
+const windowsPackages = {
+  x64: '48pULjlTwpBZ/TfbOnpnmloHaTQAYELbaiKHEX7qmrtLFIcnPigaNN3omyetPdAuvrRXrmNFRlKfvQme19ZmRA==',
+  arm64: 'lO+hS8rLV3xS5ZZZCBVfPTAqpI1VENId12qhzZ1jNPUBSzKQBOGKs+GHNplak1RHXXXpgK9UHkPQ3A2IvQ8lJg==',
+};
+
+async function findExecutable(folder) {
+  const entries = await fs.readdir(folder, { withFileTypes: true }).catch(() => []);
+  const binary = entries.find(entry => entry.isFile() && entry.name === 'codex.exe');
+  if (binary) return path.join(folder, binary.name);
+  for (const entry of entries.filter(entry => entry.isDirectory())) {
+    const result = await findExecutable(path.join(folder, entry.name));
+    if (result) return result;
+  }
+  return null;
+}
+
+async function locateCli(runtime, configured) {
+  const bundled = await findExecutable(path.join(runtime, 'codex-' + cliVersion));
+  const executableName = process.platform === 'win32' ? 'codex.exe' : 'codex';
+  const candidates = [configured, bundled, process.env.CODEX_CLI_PATH, executableName];
+  if (process.platform === 'darwin') {
+    candidates.push('/opt/homebrew/bin/codex', '/usr/local/bin/codex');
+  }
+  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+    const desktopBin = path.join(process.env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin');
+    const direct = (await fs.readdir(desktopBin, { withFileTypes: true }).catch(() => []))
+      .filter(entry => entry.isDirectory()).map(entry => path.join(desktopBin, entry.name, executableName));
+    candidates.push(...direct);
+  }
+  for (const file of new Set(candidates.filter(Boolean))) {
+    try {
+      const { stdout } = await execute(file, ['--version'], { windowsHide: true, timeout: 5000 });
+      if (stdout.trim().startsWith('codex-cli ')) return { file, version: stdout.trim().split(' ')[1] };
+    } catch {}
+  }
+  return null;
+}
+
+async function installCli(runtime, progress) {
+  const hash = windowsPackages[process.arch];
+  if (process.platform !== 'win32' || !hash) throw new Error('自动安装支持 Windows x64 和 ARM64。');
+  await fs.mkdir(runtime, { recursive: true });
+  const temporary = await fs.mkdtemp(path.join(runtime, 'download-'));
+  try {
+    const response = await fetch(
+      'https://registry.npmjs.org/@openai/codex/-/codex-' + cliVersion + '-win32-' + process.arch + '.tgz',
+      { signal: AbortSignal.timeout(600000) },
+    );
+    if (!response.ok || !response.body) throw new Error('Codex 下载失败 (' + response.status + ')');
+    const digest = createHash('sha512');
+    let bytes = 0;
+    let reported = 0;
+    const total = Number(response.headers.get('content-length'));
+    const archive = path.join(temporary, 'codex.tgz');
+    await pipeline(Readable.fromWeb(response.body), new Transform({
+      transform(chunk, _encoding, done) {
+        digest.update(chunk);
+        bytes += chunk.length;
+        if (bytes - reported > 1024 * 1024) {
+          progress({ bytes, total });
+          reported = bytes;
+        }
+        done(null, chunk);
+      },
+    }), createWriteStream(archive));
+    if (digest.digest('base64') !== hash) throw new Error('安装包校验失败。');
+    progress({ extracting: true });
+    const extracted = path.join(temporary, 'extracted');
+    await fs.mkdir(extracted);
+    await execute('tar.exe', ['-xf', archive, '-C', extracted], { timeout: 240000, windowsHide: true });
+    const executable = await findExecutable(extracted);
+    if (!executable) throw new Error('发行包缺少 codex.exe。');
+    const { stdout } = await execute(executable, ['--version'], { timeout: 15000, windowsHide: true });
+    if (stdout.trim() !== 'codex-cli ' + cliVersion) throw new Error('Codex 版本校验失败。');
+    let destination = path.join(runtime, 'codex-' + cliVersion);
+    try {
+      await fs.rename(extracted, destination);
+    } catch (error) {
+      if (!['EEXIST', 'ENOTEMPTY', 'EPERM'].includes(error.code)) throw error;
+      destination += '-' + randomUUID();
+      await fs.rename(extracted, destination);
+    }
+    return { file: path.join(destination, path.relative(extracted, executable)), version: cliVersion };
+  } finally {
+    await fs.rm(temporary, { recursive: true, force: true });
+  }
+}
+
+class Codex extends EventEmitter {
+  constructor(file, cwd, prefix = [], env = process.env) {
+    super();
+    this.pending = new Map();
+    this.sequence = 0;
+    this.child = spawn(file, [...prefix, 'app-server', '--listen', 'stdio://'], {
+      cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    this.child.on('error', error => this.disconnect(error));
+    this.child.stdin.on('error', error => this.disconnect(error));
+    this.child.on('exit', code => this.disconnect(new Error('Codex 已退出 (' + code + ')')));
+    const lines = createInterface({ input: this.child.stdout });
+    lines.on('line', line => this.receive(line));
+    this.ready = this.request('initialize', {
+      clientInfo: { name: 'inkframe', title: require('../package.json').build.productName, version: '0.1.0' },
+      capabilities: { experimentalApi: false, requestAttestation: false },
+    }).then(() => this.send({ method: 'initialized' }));
+  }
+
+  send(message) {
+    if (this.closed) throw this.closed;
+    this.child.stdin.write(JSON.stringify(message) + '\n');
+  }
+
+  request(method, params, timeout = 30000) {
+    if (this.closed) return Promise.reject(this.closed);
+    const id = ++this.sequence;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error('Codex 请求超时 (' + method + ')'));
+      }, timeout);
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        this.send({ id, method, params });
+      } catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error);
+      }
+    });
+  }
+
+  receive(line) {
+    let message;
+    try { message = JSON.parse(line); } catch { return; }
+    if (message.method && Object.hasOwn(message, 'id')) {
+      this.send({ id: message.id, error: { code: -32601, message: 'Interactive tool unavailable in Inkframe' } });
+      return;
+    }
+    if (message.method) {
+      this.emit('notification', message.method, message.params ?? {});
+      return;
+    }
+    const pending = this.pending.get(message.id);
+    if (!pending) return;
+    this.pending.delete(message.id);
+    clearTimeout(pending.timer);
+    if (message.error) pending.reject(new Error(message.error.message));
+    else pending.resolve(message.result);
+  }
+
+  disconnect(error) {
+    if (this.closed) return;
+    this.closed = error;
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.pending.clear();
+    this.emit('disconnect', error);
+  }
+
+  async models() {
+    let cursor = null;
+    const models = new Map();
+    do {
+      const page = await this.request('model/list', { cursor, limit: 50, includeHidden: false });
+      for (const model of page.data) {
+        if (model.hidden || !model.model) continue;
+        models.set(model.model, {
+          id: model.model,
+          name: model.displayName || model.model,
+          default: model.isDefault === true,
+          image: !model.inputModalities || model.inputModalities.includes('image'),
+        });
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+    return [...models.values()];
+  }
+
+  stop() {
+    this.child.stdin.destroy();
+    this.child.stdout.destroy();
+    this.child.kill();
+  }
+}
+
+module.exports = { Codex, installCli, locateCli };

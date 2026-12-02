@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>分层 SVG 预览</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#191a20;color:#eeeaf2;font:14px/1.6 system-ui,sans-serif}header{padding:20px 26px;border-bottom:1px solid #413a49}h1{font-size:21px;margin:0}header p{font-size:12px;color:#b4aaba;margin:3px 0 0}.layout{display:grid;grid-template-columns:260px minmax(0,1fr)}aside{padding:20px 14px;background:#23232b}.layer{display:flex;align-items:center;gap:8px;padding:8px}.layer label{display:flex;align-items:center;gap:9px;flex:1;font-size:12px;cursor:pointer}input{accent-color:#b99cce}button{background:#34303c;color:#e9deef;border:1px solid #62536f;border-radius:5px;padding:6px 10px;cursor:pointer}.solo{border:0;background:transparent;padding:0 3px}main{padding:20px 24px;min-width:0}.toolbar{display:flex;gap:10px;margin-bottom:20px;flex-wrap:wrap;align-items:center}.toolbar input{width:110px}.viewport{overflow:auto;padding-bottom:20px}.canvases{display:flex;gap:20px;align-items:flex-start}.card{flex:1;min-width:0}.ref{display:none}.compare .ref{display:block}.caption{font-size:12px;color:#c3b5ce;margin-bottom:7px}.paper{width:100%;aspect-ratio:__RATIO__;background-color:#ebe8ee;background-image:linear-gradient(45deg,#d4cedc 25%,transparent 25%),linear-gradient(-45deg,#d4cedc 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#d4cedc 75%),linear-gradient(-45deg,transparent 75%,#d4cedc 75%);background-size:20px 20px;background-position:0 0,0 10px,10px -10px,-10px 0;overflow:hidden}.paper svg,.paper img{display:block;width:100%;height:100%;object-fit:contain}.note{font-size:12px;color:#b5aabc;margin-top:20px}a{color:#d8bce9;margin-right:17px}#counter{font-size:12px;color:#c7b1d8;margin:0 8px 10px}@media(max-width:780px){.layout{grid-template-columns:190px minmax(0,1fr)}.canvases{display:block}.ref{margin-bottom:20px}main{padding:15px 12px}}
+</style></head><body><header><h1>分层 SVG 预览</h1><p>原生矢量 / 部件开关 / 参考对照</p></header>
+<div class="layout"><aside><div id="counter"></div><div id="layers"></div></aside><main><div class="toolbar"><button id="reset">恢复全部</button><button id="transparent">切换背景</button><button id="compare">参考对照</button><label for="zoom">缩放</label><input id="zoom" type="range" min="100" max="250" step="25" value="100"><span id="zoomLabel">100%</span></div><div class="viewport"><div id="frame"><div class="canvases" id="canvases"><section class="card ref"><div class="caption">原始参考</div><div class="paper"><img id="reference" alt="参考图"></div></section><section class="card"><div class="caption">SVG 重绘</div><div class="paper" id="art">__ART__</div></section></div></div></div><p class="note">勾选切换图层；◎ 单独查看。SVG 分组不保证自动映射为动画软件的时间轴图层。</p><p><a href="drawing.svg" download>分层 SVG</a><a id="transparentLink" href="drawing-transparent.svg" download>透明版 SVG</a><a href="layers.json">图层清单</a></p></main></div>
+<script type="application/json" id="manifest">__DATA__</script>
+<script>
+const data=JSON.parse(document.getElementById('manifest').textContent),art=document.querySelector('#art svg');
+const groups=new Map([...art.querySelectorAll('g[id]')].map(n=>[n.id,n]));
+let visible=new Set(data.layers.map(l=>l.id));
+const list=document.getElementById('layers');
+for(const l of [...data.layers].reverse()){
+ const row=document.createElement('div');row.className='layer';const label=document.createElement('label');const input=document.createElement('input');input.type='checkbox';input.checked=true;input.dataset.id=l.id;
+ const name=document.createElement('span');name.textContent=l.label;label.append(input,name);const solo=document.createElement('button');solo.className='solo';solo.textContent='◎';solo.dataset.id=l.id;solo.setAttribute('aria-label','单独查看 '+l.label);
+ input.onchange=()=>{input.checked?visible.add(l.id):visible.delete(l.id);paint()};solo.onclick=()=>{visible=new Set([l.id]);paint()};row.append(label,solo);list.append(row);
+}
+function paint(){for(const l of data.layers){const on=visible.has(l.id);groups.get(l.id).style.display=on?'':'none';[...list.querySelectorAll('input')].find(n=>n.dataset.id===l.id).checked=on}document.getElementById('counter').textContent=visible.size+' / '+data.layers.length+' 个图层可见'}
+document.getElementById('reset').onclick=()=>{visible=new Set(data.layers.map(l=>l.id));paint()};
+document.getElementById('transparent').hidden=!data.background;
+document.getElementById('transparentLink').hidden=!data.background;
+document.getElementById('transparent').onclick=()=>{visible.has(data.background)?visible.delete(data.background):visible.add(data.background);paint()};
+document.getElementById('compare').hidden=!data.reference;
+document.getElementById('reference').src=data.reference||'';
+document.getElementById('compare').onclick=()=>document.getElementById('canvases').classList.toggle('compare');
+document.getElementById('zoom').oninput=e=>{document.getElementById('frame').style.width=e.target.value+'%';document.getElementById('zoomLabel').textContent=e.target.value+'%'};paint();
+</script></body></html>

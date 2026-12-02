@@ -1,0 +1,159 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { Projects } = require('../desktop/projects.cjs');
+const { Codex } = require('../desktop/codex.cjs');
+const { readSvg, selectLayers, checkSkinBase } = require('../desktop/svg.cjs');
+const { openDrawingThread } = require('../desktop/drawing-threads.cjs');
+const { validatePose, poseRoots, framePoses, animatedSvg } = require('../desktop/motion.cjs');
+const { createFla } = require('../desktop/fla.cjs');
+const { latestRelease, releaseUrl } = require('../desktop/updates.cjs');
+const { unzipSync, strFromU8 } = require('fflate');
+
+const resources = path.join(__dirname, '..', 'resources');
+
+test('update check compares formal release versions and handles unpublished repositories', async () => {
+  const release = tag => async url => {
+    assert.equal(url, 'https://api.github.com/repos/huazizhanyes/inkframe/releases/latest');
+    return Response.json({ tag_name: tag });
+  };
+  assert.deepEqual(await latestRelease('0.9.9', release('v0.10.0')),
+    { state: 'available', current: '0.9.9', tag: 'v0.10.0' });
+  assert.equal((await latestRelease('0.10.0', release('v0.10.0'))).state, 'current');
+  assert.equal((await latestRelease('0.10.1', release('v0.10.0'))).state, 'current');
+  assert.equal((await latestRelease('0.10.1', async () => new Response(null, { status: 404 }))).state, 'unreleased');
+  await assert.rejects(latestRelease('0.10.1', async () => new Response(null, { status: 403 })), /HTTP 403/);
+  await assert.rejects(latestRelease('0.10.1', release('v0.11.0-beta.1')), /正式版本号/);
+  assert.equal(releaseUrl('v0.10.0'), 'https://github.com/huazizhanyes/inkframe/releases/tag/v0.10.0');
+  assert.throws(() => releaseUrl('https://example.invalid'), /正式版本号/);
+});
+
+test('motion commits only visible alternate poses and exports a layered graphic symbol', () => {
+  const svg = art => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">' + art + '</svg>';
+  const layer = (id, art) => '<g id="' + id + '">' + art + '</g>';
+  const mouth = '<rect x="40" y="60" width="20" height="4" fill="#531959"/>';
+  const eye = '<ellipse cx="45" cy="35" rx="8" ry="4"/>';
+  const source = readSvg(svg(layer('skin-base', '<rect width="100" height="100" fill="#fee0c5"/>')
+    + layer('eye-left', eye) + layer('mouth', mouth)));
+  const gradient = '<defs><linearGradient id="ink"><stop stop-color="#793649"/><stop offset="1" stop-color="#231320"/></linearGradient></defs>';
+  const alternate = '<ellipse cx="50" cy="62" rx="10" ry="7" fill="url(#ink)"/>';
+  const blink = '<rect x="37" y="34" width="16" height="2"/>';
+  assert.throws(() => validatePose(source, svg(layer('mouth', mouth)), 'mouth', []), /可见变化太小/);
+  assert.throws(() => validatePose(source, svg(gradient + layer('mouth', mouth + '<g display="none">' + alternate + '</g>')), 'mouth', []), /无法直接编辑/);
+  assert.throws(() => validatePose(source, svg(layer('mouth', '<rect x="90" y="60" width="20" height="4"/>')), 'mouth', []), /超出定稿画布/);
+  assert.throws(() => validatePose(source, svg(gradient + layer('mouth', alternate) + layer('eye-left', blink)), 'mouth', []), /仅交付/);
+  const artwork = validatePose(source, svg(gradient + layer('mouth', alternate) + layer('eye-left', blink)), 'mouth', ['eye-left']);
+  const draft = { layer: 'mouth', eyes: ['eye-left'], fps: 8, artwork, name: '说话' };
+  const poses = poseRoots(source.root, draft);
+  assert.deepEqual(framePoses(draft), [0, 0, 0, 1, 2, 1]);
+  assert.deepEqual(framePoses({ ...draft, eyes: [] }), [0, 0, 0, 1, 1, 1]);
+  assert.ok(poses[0].isSameNode(source.root));
+  assert.ok(poses[1].getElementsByTagName('ellipse')[0].isEqualNode(source.root.getElementsByTagName('ellipse')[0]));
+  assert.match(animatedSvg(poses, draft), /keyTimes="0;0\.6666666666666666;0\.8333333333333334;1"/);
+  const files = unzipSync(createFla(poses, source.viewBox, source.layers, draft, '测试'));
+  const main = strFromU8(files['DOMDocument.xml']);
+  assert.equal((main.match(/<DOMLayer /g) ?? []).length, 1);
+  assert.match(main, /duration="6"[^>]*><elements><DOMSymbolInstance[^>]*symbolType="graphic" loop="loop"/);
+  const symbol = strFromU8(files['LIBRARY/Expression.xml']);
+  assert.equal((symbol.match(/<DOMLayer /g) ?? []).length, 3);
+  assert.match(symbol, /index="4" duration="1"/);
+});
+
+test('SVG selection retains the original coordinates and validates native geometry', async () => {
+  const source = await fs.readFile(path.join(resources, 'demo', 'orange.svg'), 'utf8');
+  const { root, viewBox, layers } = readSvg(source);
+  assert.equal(layers.length, 8);
+  const part = readSvg(selectLayers(root, new Set(['mouth'])));
+  assert.deepEqual(part.layers.map(layer => layer.id), ['mouth']);
+  assert.deepEqual(part.viewBox, viewBox);
+  for (const payload of ['<image href="https://example.invalid/a.png"/>', '<script/>', '<path fill="url(https://example.invalid/a)"/>']) {
+    assert.throws(() => readSvg(source.replace('<title>', payload + '<title>')));
+  }
+});
+
+test('projects stage the corresponding Skill and preserve earlier versions', async t => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'inkframe-test-'));
+  t.after(() => fs.rm(folder, { recursive: true, force: true }));
+  const projects = new Projects(folder, resources);
+  const demo = await projects.demo();
+  const base = demo.versions[0];
+  const stage = await projects.stage(demo, base.id);
+  const source = await fs.readFile(path.join(stage.cwd, 'base.svg'), 'utf8');
+  assert.match(await fs.readFile(stage.skillPath, 'utf8'), /name: layered-svg-redraw/);
+  await fs.access(stage.reference);
+  const result = path.join(stage.cwd, 'result.svg');
+  await fs.writeFile(result, 'invalid');
+  await assert.rejects(projects.snapshot(demo, result, {}));
+  assert.equal((await projects.get(demo.id)).versions.length, 1);
+  await fs.writeFile(result, source.replace('id="paper"', 'id="other-paper"'));
+  await assert.rejects(projects.snapshot(demo, result, { parent: base.id }, 'mouth'), /保留原有图层/);
+  await fs.writeFile(result, source.replace('id="paper"', 'id="paper" opacity=".8"'));
+  await assert.rejects(projects.snapshot(demo, result, { parent: base.id }, 'mouth'), /所选图层以外/);
+  assert.equal((await projects.get(demo.id)).versions.length, 1);
+  await fs.writeFile(result, source.replace('M224 281c18', 'M224 280c18'));
+  const updated = await projects.snapshot(demo, result, { label: '修改版', model: 'test-model', parent: base.id }, 'mouth');
+  assert.equal((await projects.view(updated, base.id)).svg, source);
+  assert.equal(updated.versions[0].number, 2);
+  assert.equal(updated.versions[0].model, 'test-model');
+  const output = path.join(folder, 'mouth.svg');
+  await projects.export(updated, updated.versions[0].id, output, 'mouth');
+  assert.deepEqual(readSvg(await fs.readFile(output, 'utf8')).layers.map(layer => layer.id), ['mouth']);
+  const scene = await projects.create('scene', '山路');
+  assert.match(await fs.readFile((await projects.stage(scene)).skillPath, 'utf8'), /name: layered-svg-scene/);
+});
+
+test('model picker reads paginated models and preserves their API identifiers', async () => {
+  const calls = [];
+  const catalog = await Codex.prototype.models.call({
+    async request(method, params) {
+      calls.push({ method, cursor: params.cursor });
+      return params.cursor
+        ? { data: [{ model: 'b', displayName: 'Text', inputModalities: ['text'] }], nextCursor: null }
+        : { data: [{ model: 'a', displayName: 'Image', isDefault: true, inputModalities: ['text', 'image'] }, { model: 'hidden', hidden: true }], nextCursor: 'next' };
+    },
+  });
+  assert.deepEqual(calls, [{ method: 'model/list', cursor: null }, { method: 'model/list', cursor: 'next' }]);
+  assert.deepEqual(catalog, [
+    { id: 'a', name: 'Image', default: true, image: true },
+    { id: 'b', name: 'Text', default: false, image: false },
+  ]);
+});
+
+test('drawing sessions resume saved drafts and isolate historical branches', async () => {
+  const base = { id: 'v1', thread: 'main', turn: 'turn1' };
+  const project = { drawingThreads: [{ id: 'main', base: 'v2', branch: false, provider: 'local' }] };
+  const calls = [];
+  let head = 'turn1';
+  const server = { async request(method, params) {
+    calls.push([method, params]);
+    if (method === 'thread/fork') return { thread: { id: 'fork', turns: [{ id: head }] } };
+    if (method === 'thread/start') return { thread: { id: 'fresh' } };
+  } };
+  const open = (version, branch, fresh = false) => openDrawingThread(server, project, version, 'local', branch, fresh, {}, new Set());
+  assert.equal((await open({ id: 'v2' }, false)).id, 'main');
+  assert.equal((await open(base, true)).id, 'fork');
+  assert.equal(calls[0][0], 'thread/resume');
+  assert.equal(calls[1][1].lastTurnId, 'turn1');
+  head = 'turn2';
+  assert.equal((await open(base, true)).id, 'fresh');
+  assert.deepEqual(calls.slice(-3).map(([method]) => method), ['thread/fork', 'thread/archive', 'thread/start']);
+  project.drawingThreads.push({ id: 'fork', base: 'v1', branch: true, provider: 'local' });
+  assert.equal((await open(base, true)).id, 'fork');
+  assert.equal((await open(base, true, true)).id, 'fresh');
+  server.request = async () => { throw new Error('thread missing'); };
+  await assert.rejects(open(base, true), { code: 'DRAWING_RESUME_FAILED' });
+});
+
+test('expression skin fills the viewBox in a single opaque, independently hideable layer', () => {
+  const rect = '<rect x="-5" y="12" width="100" height="80" fill="#dfa587"/>';
+  const svg = part => readSvg('<svg xmlns="http://www.w3.org/2000/svg" viewBox="-5 12 100 80">'
+    + '<g id="skin-base" aria-label="肤色底">' + part + '</g><g id="mouth"><path d="M1 2L4 3"/></g></svg>');
+  assert.doesNotThrow(() => checkSkinBase(svg(rect)));
+  for (const invalid of [rect.replace('100', '90'), rect.replace('#dfa587', '#dfa58799'),
+    rect.replace('/>', ' rx="2"/>'), rect.replace('/>', ' opacity=".5"/>'),
+    '<path d="M-5 12h100v80h-100z" fill="#dfa587"/>']) {
+    assert.throws(() => checkSkinBase(svg(invalid)), /肤色底/);
+  }
+});

@@ -1,0 +1,363 @@
+const { _electron } = require('playwright');
+const { strict: assert } = require('node:assert');
+const { mkdtemp, rm, readFile, readdir } = require('node:fs/promises');
+const path = require('node:path');
+const os = require('node:os');
+const { readSvg, checkSkinBase } = require('../desktop/svg.cjs');
+
+async function check() {
+  const profile = await mkdtemp(path.join(os.tmpdir(), 'inkframe-ui-'));
+  const packaged = process.env.INKFRAME_TEST_EXE;
+  const { INKFRAME_TEST_RELAY_KEY: relayKey, ...env } = process.env;
+  const launch = () => _electron.launch({
+    executablePath: packaged || undefined,
+    args: [...(packaged ? [] : ['.']), '--user-data-dir=' + profile],
+    env,
+    timeout: 25000,
+  });
+  let electron = await launch();
+  try {
+    let page = await electron.firstWindow();
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    const app = page.getByRole('heading', { name: '橘子微笑' });
+    await app.waitFor();
+    await page.getByText('8 个对象图层').waitFor();
+    await page.locator('.paper img').evaluate(image => image.decode());
+    assert.equal(await page.title(), '闪帧Ai画师');
+    await page.locator('.brand-mark').evaluate(async image => {
+      await image.decode();
+      const canvas = document.createElement('canvas');
+      const context = canvas.getContext('2d');
+      context.drawImage(image, 0, 0);
+      if (context.getImageData(0, 0, 1, 1).data[3] !== 0) throw new Error('Logo background is opaque');
+    });
+    const iconPath = path.join(packaged ? path.join(path.dirname(packaged), 'resources', 'workbench') : path.resolve(__dirname, '..', 'resources'), 'branding', 'icon.ico');
+    const icon = await electron.evaluate(async ({ app }, filename) => {
+      const image = await app.getFileIcon(filename);
+      return !image.isEmpty();
+    }, iconPath);
+    assert.equal(icon, true);
+
+    const expandFruit = page.getByRole('button', { name: '展开 橘子轮廓' });
+    await expandFruit.waitFor();
+    assert.equal(await page.getByText('分组 1', { exact: true }).count(), 0);
+    await expandFruit.click();
+    assert.equal(await page.getByText('圆形 6', { exact: true }).count(), 0);
+    await page.getByRole('button', { name: '展开 分组 1' }).click();
+    await page.getByRole('button', { name: '隐藏 圆形 6' }).click();
+    const preview = page.locator('.paper img');
+    assert.match(decodeURIComponent(await preview.getAttribute('src')), /<circle cx="381"[^>]+display="none"/);
+    assert.doesNotMatch(decodeURIComponent(await preview.getAttribute('src')), /<g id="fruit"[^>]+display="none"/);
+    await page.getByRole('button', { name: '橘子轮廓', exact: true }).click();
+    await page.getByRole('button', { name: '独显图层' }).click();
+    assert.match(decodeURIComponent(await preview.getAttribute('src')), /<circle cx="381"[^>]+display="none"/);
+    await page.getByRole('button', { name: '退出独显' }).click();
+    await page.getByRole('button', { name: '清除选中' }).click();
+    await page.getByRole('button', { name: '显示 圆形 6' }).click();
+    assert.doesNotMatch(decodeURIComponent(await preview.getAttribute('src')), /<circle cx="381"[^>]+display="none"/);
+    await page.getByRole('button', { name: '折叠 橘子轮廓' }).click();
+    assert.equal(await page.getByText('分组 1', { exact: true }).count(), 0);
+
+    const darkMode = page.getByRole('button', { name: '切换到夜间模式' });
+    const lightMode = page.getByRole('button', { name: '切换到日间模式' });
+    const art = await preview.getAttribute('src');
+    await darkMode.click();
+    await page.locator('html[data-theme="dark"]').waitFor();
+    assert.equal(await preview.getAttribute('src'), art);
+    await lightMode.click();
+    await page.locator('html[data-theme="light"]').waitFor();
+    await darkMode.click();
+    await page.locator('html[data-theme="dark"]').waitFor();
+    if (process.env.INKFRAME_DARK_SCREENSHOT) {
+      await expandFruit.click();
+      await page.getByRole('button', { name: '折叠 分组 1' }).waitFor();
+      await page.screenshot({ path: process.env.INKFRAME_DARK_SCREENSHOT });
+    }
+    await electron.close();
+    electron = await launch();
+    page = await electron.firstWindow();
+    page.on('pageerror', error => errors.push(error.message));
+    await page.locator('html[data-theme="dark"]').waitFor();
+    await page.getByRole('button', { name: '切换到日间模式' }).click();
+    await page.locator('html[data-theme="light"]').waitFor();
+    await page.getByText('8 个对象图层').waitFor();
+    console.log('Desktop verified branding, collapsed nested layers, child visibility and dark theme persistence');
+
+    await page.getByRole('button', { name: '放大', exact: true }).click();
+    await page.getByText('125%').waitFor();
+    await page.getByRole('button', { name: '重置画布' }).click();
+    await page.locator('.artboard').hover({ position: { x: 100, y: 120 } });
+    await page.mouse.wheel(0, -120);
+    await page.waitForFunction(() => Number(document.querySelector('.zoom span').textContent.replace('%', '')) > 100);
+    await page.mouse.wheel(0, 120);
+    await page.getByText('100%', { exact: true }).waitFor();
+    for (const mode of ['对照', '参考图', '成品']) {
+      await page.getByRole('button', { name: mode, exact: true }).click();
+      assert.equal(await page.locator('.paper img').count(), mode === '对照' ? 2 : 1);
+      const artboard = page.locator('.artboard');
+      const paper = page.locator('.paper').first();
+      const boardBounds = await artboard.boundingBox();
+      const initialTransform = await paper.evaluate(element => element.style.transform);
+      for (let repeat = 0; repeat < 2; repeat++) {
+        const bounds = await paper.boundingBox();
+        const x = bounds.x + bounds.width / 2;
+        const y = bounds.y + bounds.height / 2;
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(x + 22, y + 19, { steps: 4 });
+        await page.locator('.artboard.panning').waitFor();
+        await page.mouse.up();
+        await page.locator('.artboard.panning').waitFor({ state: 'detached' });
+      }
+      const moved = await paper.evaluate(element => element.style.transform);
+      assert.notEqual(moved, initialTransform);
+      const bounds = await paper.boundingBox();
+      await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(boardBounds.x - 14, boardBounds.y + 5, { steps: 5 });
+      await page.mouse.up();
+      await page.locator('.artboard.panning').waitFor({ state: 'detached' });
+      assert.equal(await page.evaluate(() => window.getSelection().toString()), '');
+      await page.getByRole('button', { name: '重置画布' }).click();
+    }
+    const exportPath = path.join(profile, 'mouth.svg');
+    await electron.evaluate(({ dialog }, output) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: output }); }, exportPath);
+    await page.getByRole('button', { name: '嘴型', exact: true }).click();
+    await page.getByRole('button', { name: '独显图层' }).click();
+    const svg = await page.locator('.paper img').getAttribute('src');
+    assert.match(decodeURIComponent(svg), /id="paper"[^>]+display="none"/);
+    await page.getByRole('button', { name: '导出图层' }).click();
+    await page.getByText('SVG 已导出').waitFor();
+    assert.deepEqual(readSvg(await readFile(exportPath, 'utf8')).layers.map(layer => layer.id), ['mouth']);
+    await page.getByRole('button', { name: '退出独显' }).click();
+    await page.getByRole('button', { name: '清除选中' }).click();
+    await page.getByRole('button', { name: '隐藏 腮红' }).click();
+    await page.getByRole('button', { name: '显示 腮红' }).click();
+    const select = page.getByRole('combobox', { name: 'Codex 模型' });
+    await page.waitForFunction(() => document.querySelectorAll('select option:not(:disabled)').length > 1, { timeout: 35000 });
+    const values = await select.locator('option:not(:disabled):not([value="__models__"])').evaluateAll(options => options.map(option => option.value));
+    assert.deepEqual(values, ['gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.2-astra']);
+    await select.selectOption(values[1]);
+    assert.equal(await select.inputValue(), values[1]);
+    await page.getByRole('button', { name: 'Codex 设置' }).click();
+    await page.getByRole('heading', { name: '已检测到 Codex 配置' }).waitFor();
+    await page.getByRole('button', { name: '配置中转站' }).click();
+    const address = page.getByRole('textbox', { name: 'API 基地址' });
+    assert.equal(await address.inputValue(), 'https://sub2api.hzzy.top/');
+    await address.fill('https://example.com/v1');
+    assert.equal(await page.getByLabel('API 密钥').getAttribute('required'), '');
+    await page.getByRole('button', { name: '取消', exact: true }).click();
+    await page.getByRole('button', { name: '模型', exact: true }).click();
+    await page.getByRole('textbox', { name: '搜索模型' }).fill('6.1-sol');
+    const sol = page.getByRole('checkbox', { name: '在工具栏显示 6.1 Sol' });
+    await sol.uncheck();
+    assert.equal(await select.locator('option[value="gpt-6.1-sol"]').count(), 0);
+    await sol.check();
+    await page.getByRole('button', { name: '恢复默认' }).click();
+    await page.getByRole('button', { name: '关闭', exact: true }).click();
+    console.log('Desktop verified consecutive panning in all views, wheel zoom, layer isolation, export, connection form, and ' + values.length + ' selectable CLI models');
+    await electron.evaluate(({ shell }) => {
+      globalThis.inkframeExternalLinks = [];
+      shell.openExternal = async url => { globalThis.inkframeExternalLinks.push(url); };
+    });
+    await page.getByRole('button', { name: '打开 GitHub 仓库' }).click();
+    assert.deepEqual(await electron.evaluate(() => globalThis.inkframeExternalLinks), ['https://github.com/huazizhanyes/inkframe']);
+    await electron.evaluate(() => {
+      globalThis.inkframeFetch = globalThis.fetch;
+      globalThis.fetch = async (url, options) => url === 'https://api.github.com/repos/huazizhanyes/inkframe/releases/latest'
+        ? Response.json({ tag_name: 'v99.0.0' }) : globalThis.inkframeFetch(url, options);
+    });
+    await page.getByRole('button', { name: '检查更新' }).click();
+    const updates = page.getByRole('dialog', { name: '检查更新' });
+    await updates.getByText('有新版本 v99.0.0').waitFor();
+    await updates.getByRole('button', { name: '打开下载页面' }).click();
+    assert.equal((await electron.evaluate(() => globalThis.inkframeExternalLinks)).at(-1),
+      'https://github.com/huazizhanyes/inkframe/releases/tag/v99.0.0');
+    await updates.getByRole('button', { name: '关闭' }).click();
+    await electron.evaluate(() => { globalThis.fetch = globalThis.inkframeFetch; });
+    if (relayKey) {
+      await page.getByRole('button', { name: 'Codex 设置' }).click();
+      await page.getByRole('button', { name: /配置中转站|更换配置/ }).click();
+      await page.getByLabel('API 密钥').fill(relayKey);
+      await page.getByRole('button', { name: '验证并启用' }).click();
+      await page.getByText('Codex 中转配置已启用').waitFor({ timeout: 95000 });
+      const settings = await readFile(path.join(profile, 'settings.json'), 'utf8');
+      assert.equal(JSON.parse(settings).provider, 'recommended');
+      assert.equal(settings.includes(relayKey), false);
+      await page.reload();
+      await page.getByRole('button', { name: 'Codex 可用' }).waitFor();
+      await page.getByRole('button', { name: 'Codex 设置' }).click();
+      assert.match(await page.locator('.connection-card').innerText(), /HZ.*中转站/);
+      await page.getByRole('button', { name: '更换配置' }).click();
+      assert.equal(await address.inputValue(), 'https://sub2api.hzzy.top/');
+      assert.equal(await page.getByLabel('API 密钥').getAttribute('required'), null);
+      await page.getByLabel('API 密钥').fill('inkframe-invalid-test-key');
+      await page.getByRole('button', { name: '验证并启用' }).click();
+      await page.getByRole('alert').filter({ hasText: 'Codex 验证失败' }).waitFor({ timeout: 95000 });
+      assert.equal(await readFile(path.join(profile, 'settings.json'), 'utf8'), settings);
+      await page.getByRole('button', { name: '取消', exact: true }).click();
+      await page.getByRole('button', { name: '关闭', exact: true }).click();
+      console.log('Desktop verified successful relay activation, failed replacement, encrypted settings and reload');
+    }
+    const screenshot = process.env.INKFRAME_SCREENSHOT;
+    if (screenshot && !process.env.INKFRAME_TEST_MODEL) await page.screenshot({ path: screenshot });
+    if (process.env.INKFRAME_TEST_MODEL) {
+      await select.selectOption(process.env.INKFRAME_TEST_MODEL);
+      await page.getByRole('button', { name: '嘴型', exact: true }).click();
+      await page.getByRole('textbox', { name: '绘制指令' }).fill('只修改嘴型，把嘴微微画宽一点。只编辑 mouth 图层里第一条 path 的 d，保留其余所有 SVG 内容。');
+      await page.getByRole('button', { name: '发送修改' }).click();
+      const activity = page.locator('.run-log');
+      await activity.getByText('修改中', { exact: true }).waitFor();
+      const timer = page.getByRole('timer', { name: '绘制用时' });
+      await timer.waitFor();
+      const initialTime = await timer.innerText();
+      await page.waitForFunction(time => document.querySelector('[role="timer"]')?.textContent !== time, initialTime);
+      assert.deepEqual(await activity.allTextContents(), ['修改中']);
+      await page.getByRole('button', { name: /v2 · 修改版/ }).waitFor({ timeout: 120000 }).catch(async error => {
+        console.error('Live task:', await page.locator('.toast').allTextContents(), await page.locator('.run-log').allTextContents());
+        throw error;
+      });
+      await page.getByText('8 个对象图层').waitFor();
+      const current = decodeURIComponent((await page.locator('.paper img').getAttribute('src')).split(',')[1]);
+      const original = await readFile(path.join(__dirname, '..', 'resources', 'demo', 'orange.svg'), 'utf8');
+      const parts = svg => Array.from(readSvg(svg).root.childNodes)
+        .filter(node => node.nodeType === 1 && node.localName === 'g');
+      const before = parts(original);
+      const after = parts(current);
+      assert.deepEqual(after.map(node => node.getAttribute('id')), before.map(node => node.getAttribute('id')));
+      const geometry = nodes => nodes.map(node => node.toString().replace(/>\s+</g, '><'));
+      assert.deepEqual(geometry(after.slice(0, -1)), geometry(before.slice(0, -1)));
+      assert.notEqual(after.at(-1).getElementsByTagName('path')[0].getAttribute('d'), before.at(-1).getElementsByTagName('path')[0].getAttribute('d'));
+      await page.getByRole('button', { name: '绘制记录', exact: true }).click();
+      assert.deepEqual(await activity.allTextContents(), ['已保存新版本']);
+      if (screenshot) {
+        await page.getByRole('button', { name: /图层\s*8/ }).click();
+        await page.getByRole('button', { name: '关闭通知' }).click({ timeout: 1000 }).catch(() => {});
+        await page.screenshot({ path: screenshot });
+      }
+      console.log('Live Codex SVG revision saved');
+    }
+    if (process.env.INKFRAME_TEST_INITIAL) {
+      await select.selectOption(process.env.INKFRAME_TEST_INITIAL);
+      await page.getByRole('button', { name: '新建项目' }).click();
+      if (process.env.INKFRAME_TEST_PROP) await page.getByRole('button', { name: '道具', exact: true }).click();
+      await page.getByRole('textbox', { name: '项目名称' }).fill('初稿测试');
+      await page.getByRole('button', { name: '创建项目' }).click();
+      await page.getByRole('heading', { name: '初稿测试' }).waitFor();
+      const reference = process.env.INKFRAME_TEST_REFERENCE || path.join(__dirname, '..', 'resources', 'demo', 'orange-reference.png');
+      const cdp = await page.context().newCDPSession(page);
+      const canvas = await page.locator('.artboard').boundingBox();
+      const point = { x: Math.round(canvas.x + canvas.width / 2), y: Math.round(canvas.y + canvas.height / 2) };
+      const data = { items: [], files: [reference], dragOperationsMask: 1 };
+      await cdp.send('Input.dispatchDragEvent', { type: 'dragEnter', ...point, data });
+      await cdp.send('Input.dispatchDragEvent', { type: 'dragOver', ...point, data });
+      await cdp.send('Input.dispatchDragEvent', { type: 'drop', ...point, data });
+      await cdp.detach();
+      await page.getByRole('img', { name: '参考图' }).waitFor();
+      assert.equal(await page.getByRole('textbox', { name: '绘制指令' }).count(), 0);
+      await page.getByRole('button', { name: '开始绘制' }).click();
+      await page.getByRole('timer', { name: '绘制用时' }).waitFor();
+      const version = page.getByRole('button', { name: /v1 · 初稿/ });
+      const draftError = page.locator('.draft-error');
+      await version.or(draftError).first().waitFor({ timeout: 240000 });
+      assert.equal(await draftError.count(), 0, await draftError.textContent({ timeout: 250 }).catch(() => ''));
+      await page.getByRole('img', { name: '分层 SVG' }).evaluate(image => image.decode());
+      await page.getByRole('textbox', { name: '绘制指令' }).waitFor();
+      if (process.env.INKFRAME_TEST_PROP) {
+        const image = page.getByRole('img', { name: '分层 SVG' });
+        const markup = decodeURIComponent((await image.getAttribute('src')).split(',')[1]);
+        const { layers } = readSvg(markup);
+        const body = layers.find(layer => /杯身|瓶身/.test(layer.label));
+        assert.ok(body && layers.some(layer => /杯盖|瓶盖/.test(layer.label)), JSON.stringify(layers));
+        await page.getByRole('button', { name: body.label, exact: true }).click();
+        await page.getByRole('button', { name: '导出图层' }).click();
+        await page.getByText('SVG 已导出').waitFor();
+        assert.deepEqual(readSvg(await readFile(exportPath, 'utf8')).layers.map(layer => layer.id), [body.id]);
+        if (screenshot) await page.screenshot({ path: screenshot });
+      } else if (process.env.INKFRAME_TEST_REFERENCE) {
+        const image = page.getByRole('img', { name: '分层 SVG' });
+        const markup = decodeURIComponent((await image.getAttribute('src')).split(',')[1]);
+        const info = readSvg(markup);
+        checkSkinBase(info);
+        const { layers } = info;
+        assert.equal(layers[0].id, 'skin-base');
+        assert.equal(layers[0].label, '肤色底');
+        assert.equal(layers.some(layer => /hair|earrings?|^ear[-_]|neck|头发|耳朵|耳饰|脖子|衣领|背景/.test(layer.id + ' ' + layer.label)), false);
+        await page.getByRole('button', { name: '隐藏 肤色底' }).click();
+        assert.match(decodeURIComponent(await image.getAttribute('src')), /id="skin-base"[^>]+display="none"/);
+        await page.getByRole('button', { name: '显示 肤色底' }).click();
+        if (screenshot) {
+          await page.getByRole('button', { name: '对照', exact: true }).click();
+          await page.screenshot({ path: screenshot });
+        }
+      }
+      await page.getByRole('button', { name: 'Codex 可用' }).waitFor();
+      console.log('Live initial Codex SVG drawn from imported PNG');
+      if (process.env.INKFRAME_TEST_BRANCH) {
+        const projectsPath = path.join(profile, 'projects');
+        const locateProject = async () => {
+          for (const id of await readdir(projectsPath)) {
+            const file = path.join(projectsPath, id, 'project.json');
+            const project = JSON.parse(await readFile(file, 'utf8'));
+            if (project.name === '初稿测试') return project;
+          }
+          throw new Error('Test project missing');
+        };
+        const { id, versions: [first] } = await locateProject();
+        assert.ok(first.turn && first.thread && first.elapsedMs > 0);
+        const versionSvg = version => readFile(path.join(projectsPath, id, 'versions', version.id, 'result.svg'), 'utf8');
+        const original = await versionSvg(first);
+        await page.getByRole('button', { name: '设为定稿' }).click();
+        await page.getByRole('button', { name: '已定稿', pressed: true }).waitFor();
+        await electron.close();
+        electron = await launch();
+        page = await electron.firstWindow();
+        page.on('pageerror', error => errors.push(error.message));
+        await page.getByRole('heading', { name: '初稿测试' }).waitFor();
+        await page.getByRole('button', { name: '已定稿', pressed: true }).waitFor();
+        await page.getByRole('button', { name: /图层\s*\d+/ }).click();
+        const edit = async (prompt, number) => {
+          await page.getByRole('button', { name: '肤色底', exact: true }).click();
+          await page.getByRole('textbox', { name: '绘制指令' }).fill(prompt);
+          await page.getByRole('button', { name: '发送修改' }).click();
+          await page.getByRole('timer', { name: '绘制用时' }).waitFor();
+          await page.getByRole('button', { name: new RegExp('v' + number + ' · 修改版') }).waitFor({ timeout: 120000 })
+            .catch(async error => {
+              console.error(await page.locator('.run-log, .resume-error, .toast').allTextContents());
+              throw error;
+            });
+        };
+        await edit('只改肤色底，把矩形的 fill 改为 #e6b29a，其他内容保持原样。', 2);
+        const { versions: [second] } = await locateProject();
+        assert.equal(second.thread, first.thread);
+        assert.notEqual(second.turn, first.turn);
+        assert.equal(second.parent, first.id);
+        await page.getByRole('button', { name: /v1 · 初稿.*定稿/ }).click();
+        assert.equal(await page.getByRole('textbox', { name: '绘制指令' }).count(), 0);
+        await page.getByRole('button', { name: '从 v1 继续' }).click();
+        await edit('只改肤色底，把矩形的 fill 改为 #dfa587，其他内容保持原样。', 3);
+        const { finalVersion, versions: [third] } = await locateProject();
+        assert.notEqual(third.thread, first.thread);
+        assert.equal(third.parent, first.id);
+        assert.equal(finalVersion, first.id);
+        assert.equal(await versionSvg(first), original);
+        assert.match(await versionSvg(third), /fill="#dfa587"/);
+        await page.getByRole('button', { name: /v3 · 修改版.*基于 v1/ }).waitFor();
+        console.log('Live Codex resumed after desktop restart and branched from v1, preserving the original and final marker');
+      }
+    }
+    if (relayKey) {
+      await page.getByRole('button', { name: 'Codex 设置' }).click();
+      await page.getByRole('button', { name: '切回本机 Codex' }).click();
+      await page.getByText('已切回本机 Codex').waitFor();
+      assert.equal(JSON.parse(await readFile(path.join(profile, 'settings.json'), 'utf8')).provider, 'local');
+    }
+    assert.deepEqual(errors, []);
+  } finally {
+    await electron.close();
+    await rm(profile, { recursive: true, force: true, maxRetries: 4 });
+  }
+}
+
+check().catch(error => { console.error(error); process.exitCode = 1; });
