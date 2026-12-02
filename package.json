@@ -16,7 +16,7 @@
     "build": "node build.mjs",
     "test": "node --test test/*.test.cjs",
     "package": "npm run build && electron-builder --win nsis --publish never",
-    "package:mac": "npm run build && electron-builder --mac dmg --arm64 --x64 --publish never"
+    "package:mac": "npm run build && electron-builder --mac dmg --publish never"
   },
   "dependencies": {
     "@resvg/resvg-js": "2.6.2",
@@ -62,7 +62,7 @@
     },
     "mac": {
       "category": "public.app-category.graphics-design",
-      "icon": "resources/branding/icon.ico",
+      "icon": "resources/branding/icon.icns",
       "artifactName": "闪帧Ai画师-${version}-macOS-${arch}.${ext}"
     },
     "nsis": {

@@ -93,15 +93,18 @@ node test/desktop-smoke.cjs
 
 ## macOS 本机打包
 
-在 Mac 上安装 Codex CLI 和 Node.js 24 或更新版本，克隆本仓库后运行以下命令。首次打开工作台时可使用「选择程序」定位本机 Codex。
+在 Mac 上安装 Node.js 24 或更新版本和 [Codex CLI](https://developers.openai.com/codex/cli/)。先在终端运行 `codex --version`，确认能看到版本号，再进入本仓库目录打包。
 
 ```sh
 npm ci
-npm start
 npm run package:mac
 ```
 
-DMG 输出到 `dist/`，分别适用于 Apple Silicon 和 Intel。当前桌面回归在 Windows 上完成，macOS 打包和运行待实机验证。向其他用户分发前，可使用 Apple Developer ID 签名并公证。
+DMG 输出到 `dist/`，默认跟随当前 Node.js 的架构。`arm64` 对应 Apple Silicon，`x64` 对应 Intel。需要同时生成两个架构时，运行 `npm run package:mac -- --arm64 --x64`。
+
+本机可用 `npm start` 运行源码，或打开 DMG 后把应用拖进「应用程序」。Mac 版使用本机安装的 Codex CLI。若工作台未检测到，可以在设置中点「选择程序」，路径可通过终端的 `command -v codex` 查看。
+
+没有 Apple Developer ID、本机需要给应用签名时，可以用 `npm run package:mac -- --config.mac.identity=- --config.mac.hardenedRuntime=false` 生成临时签名的测试包。向其他用户正式分发前，请使用 Apple Developer ID 签名并公证。
 
 ## 版本发布
 
