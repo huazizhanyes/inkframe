@@ -112,11 +112,21 @@ DMG 输出到 `dist/`，默认跟随当前 Node.js 的架构。`arm64` 对应 Ap
 
 没有 Apple Developer ID、本机需要给应用签名时，可以用 `npm run package:mac -- --config.mac.identity=- --config.mac.hardenedRuntime=false` 生成临时签名的测试包。向其他用户正式分发前，请使用 Apple Developer ID 签名并公证。
 
+v0.1.3 的 Mac 安装包使用临时签名。如果你确认安装包来自本仓库的 GitHub Release，遇到「Apple 无法验证」时，先把应用拖进「应用程序」并尝试打开，再到「系统设置 → 隐私与安全性」点击「仍要打开」，然后确认。参见 [Apple 支持](https://support.apple.com/zh-cn/102445)。
+
 ## 版本发布
 
 应用右上角的 GitHub 图标打开本仓库。点击「检查更新」，发现新版本后打开下载页面。Windows 用户关闭应用后运行新版安装包，即可覆盖升级。项目和应用配置保存在用户数据目录。
 
 发布时同步更新 `package.json` 和 `package-lock.json` 中的版本号，例如使用 `npm version patch`。在 GitHub 发布对应的 `vX.Y.Z` 正式 Release，并上传已测试的 Windows 安装包和 macOS DMG。
+
+macOS 正式包由 GitHub Actions 的 `Package macOS release` 工作流生成。运行前，在仓库的 Actions secrets 中配置以下凭据：
+
+- `MAC_CSC_LINK`：包含私钥的 Developer ID Application `.p12` 文件的 Base64 内容。
+- `MAC_CSC_KEY_PASSWORD`：导出 `.p12` 时设置的密码。
+- `APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD`、`APPLE_TEAM_ID`：用于 Apple 公证的开发者账号、App 专用密码和开发者团队 ID。
+
+创建对应版本的 Git 标签和 Release 草稿后，用标签和草稿 ID 启动工作流。Apple 芯片和 Intel 安装包分别经过签名、公证和 Gatekeeper 检查，再上传到草稿。
 
 ## 项目结构
 

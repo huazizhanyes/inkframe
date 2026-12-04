@@ -43,17 +43,52 @@ jobs:
           test "$(node -p process.arch)" = "$TARGET_ARCH"
           npm ci
           npm test
-      - name: Build disk image
+      - name: Build signed disk image
+        env:
+          CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
         run: |
-          npm run package:mac -- "--$TARGET_ARCH" --config.mac.identity=- \
-            --config.mac.hardenedRuntime=false \
+          : "${CSC_LINK:?Configure the MAC_CSC_LINK secret with a Developer ID Application PKCS#12 certificate}"
+          : "${CSC_KEY_PASSWORD:?Configure the MAC_CSC_KEY_PASSWORD secret}"
+          npm run package:mac -- "--$TARGET_ARCH" --config.mac.type=distribution \
+            --config.mac.forceCodeSigning=true --config.mac.hardenedRuntime=true \
+            --config.mac.notarize=false --config.dmg.sign=true \
             "--config.mac.artifactName=Inkframe-${RELEASE_TAG#v}-macOS-$TARGET_ARCH.dmg"
+          codesign --verify --verbose=2 "dist/Inkframe-${RELEASE_TAG#v}-macOS-$TARGET_ARCH.dmg"
+      - name: Notarize and staple disk image
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          : "${APPLE_ID:?Configure the APPLE_ID secret}"
+          : "${APPLE_APP_SPECIFIC_PASSWORD:?Configure the APPLE_APP_SPECIFIC_PASSWORD secret}"
+          : "${APPLE_TEAM_ID:?Configure the APPLE_TEAM_ID secret}"
+          dmg="dist/Inkframe-${RELEASE_TAG#v}-macOS-$TARGET_ARCH.dmg"
+          auth=(--apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID")
+          submission=$(xcrun notarytool submit "$dmg" "${auth[@]}" --wait --timeout 30m --output-format json)
+          echo "$submission"
+          if ! jq -e '.status == "Accepted"' <<< "$submission" > /dev/null; then
+            submission_id=$(jq -r '.id // empty' <<< "$submission")
+            if [[ -n "$submission_id" ]]; then
+              xcrun notarytool log "$submission_id" "${auth[@]}"
+            fi
+            exit 1
+          fi
+          xcrun stapler staple "$dmg"
+      - name: Check Gatekeeper assessment
+        run: |
+          dmg="dist/Inkframe-${RELEASE_TAG#v}-macOS-$TARGET_ARCH.dmg"
+          xcrun stapler validate "$dmg"
+          spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
       - name: Check bundled application
         run: |
           mount_dir=$(mktemp -d)
           hdiutil attach "dist/Inkframe-${RELEASE_TAG#v}-macOS-$TARGET_ARCH.dmg" -mountpoint "$mount_dir" -nobrowse
           trap 'hdiutil detach "$mount_dir"' EXIT
           export INKFRAME_TEST_APP="$mount_dir/闪帧Ai画师.app"
+          codesign --verify --deep --strict --verbose=2 "$INKFRAME_TEST_APP"
+          spctl --assess --type execute --verbose=2 "$INKFRAME_TEST_APP"
           export INKFRAME_TEST_BIN=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$INKFRAME_TEST_APP/Contents/Info.plist")
           node <<'JS'
           const assert = require('node:assert/strict');
