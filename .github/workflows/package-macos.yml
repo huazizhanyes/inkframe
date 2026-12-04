@@ -7,6 +7,10 @@ on:
         description: Existing release tag with a draft GitHub Release
         required: true
         type: string
+      release-id:
+        description: GitHub draft release ID
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -49,7 +53,8 @@ jobs:
           mount_dir=$(mktemp -d)
           hdiutil attach "dist/Inkframe-${RELEASE_TAG#v}-macOS-$TARGET_ARCH.dmg" -mountpoint "$mount_dir" -nobrowse
           trap 'hdiutil detach "$mount_dir"' EXIT
-          export INKFRAME_TEST_APP=$(find "$mount_dir" -maxdepth 1 -name '*.app' -print -quit)
+          export INKFRAME_TEST_APP="$mount_dir/闪帧Ai画师.app"
+          export INKFRAME_TEST_BIN=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$INKFRAME_TEST_APP/Contents/Info.plist")
           node <<'JS'
           const assert = require('node:assert/strict');
           const fs = require('node:fs/promises');
@@ -59,7 +64,7 @@ jobs:
 
           (async () => {
             const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'inkframe-release-'));
-            const executablePath = path.join(process.env.INKFRAME_TEST_APP, 'Contents', 'MacOS', '闪帧Ai画师');
+            const executablePath = path.join(process.env.INKFRAME_TEST_APP, 'Contents', 'MacOS', process.env.INKFRAME_TEST_BIN);
             const app = await _electron.launch({ executablePath, args: ['--user-data-dir=' + profile] });
             try {
               const page = await app.firstWindow();
@@ -73,7 +78,7 @@ jobs:
               }, target);
               await page.getByRole('button', { name: '导出 SVG', exact: true }).click();
               await page.getByText('SVG 已导出').waitFor();
-              assert.match(await fs.readFile(target, 'utf8'), /<svg/);
+              assert.match(await fs.readFile(target, 'utf8'), /<svg[ >]/);
             } finally {
               await app.close();
             }
@@ -82,6 +87,13 @@ jobs:
       - name: Upload to draft release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.release-id }}
         run: |
-          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
-          gh release upload "$RELEASE_TAG" "dist/Inkframe-${RELEASE_TAG#v}-macOS-$TARGET_ARCH.dmg"
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]
+          upload_url=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
+            --jq '. | select(.draft and .tag_name == env.RELEASE_TAG) | .upload_url | split("{")[0]')
+          test -n "$upload_url"
+          filename="Inkframe-${RELEASE_TAG#v}-macOS-$TARGET_ARCH.dmg"
+          curl --fail-with-body --silent --show-error \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
+            --data-binary "@dist/$filename" "$upload_url?name=$filename"
