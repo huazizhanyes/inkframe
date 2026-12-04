@@ -1,11 +1,13 @@
 const { app, BrowserWindow, Menu, Tray, ipcMain, dialog, shell, safeStorage, nativeImage } = require('electron');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { Codex, locateCli, installCli } = require('./codex.cjs');
 const { Projects, writeJson } = require('./projects.cjs');
 const { MotionProjects, formats: motionFormats } = require('./motion-projects.cjs');
 const { openDrawingThread } = require('./drawing-threads.cjs');
+const { drawingFailure } = require('./drawing-retry.cjs');
+const { readSvg } = require('./svg.cjs');
 const { recommendedUrl, providerUrl, modelId, providerId, providerServer, validateProvider } = require('./providers.cjs');
 const { repositoryUrl, latestRelease, releaseUrl } = require('./updates.cjs');
 const { fetchCommunityQr } = require('./community.cjs');
@@ -17,6 +19,7 @@ const appId = 'org.inkframe.workbench';
 const { productName } = require('../package.json');
 const taskbarAppId = installed ? appId : appId + '.source';
 const iconPath = path.join(resources, 'branding', process.platform === 'win32' ? 'icon.ico' : 'icon.png');
+const mac = process.platform === 'darwin';
 const userData = app.getPath('userData');
 app.setName(productName);
 app.setPath('userData', installed && path.basename(userData) === productName
@@ -36,10 +39,13 @@ let connection;
 let installation;
 let switching;
 let connectionIssue;
-let importing = false;
-let finalizing = false;
 let managingProjects = false;
-let active;
+let projectFolderChanging = false;
+const projectWrites = new Set();
+const drawingLimit = 5;
+const activeTasks = new Map();
+const retryDelays = [1500, 4000];
+let verification = Promise.resolve();
 let login;
 const threads = new Set();
 const sampleImage = path.join(resources, 'demo', 'orange-reference.png');
@@ -85,14 +91,17 @@ async function inspectConnection(server) {
   return { fingerprint: connectionFingerprint(cli, details), missing, model: details.model ?? profile?.model };
 }
 
-async function markVerified(fingerprint, model) {
-  connectionIssue = null;
-  if (settings.verified?.[settings.provider ?? 'local']?.fingerprint === fingerprint
-    && settings.verified[settings.provider ?? 'local'].model === model) return;
-  const next = { ...settings,
-    verified: { ...settings.verified, [settings.provider ?? 'local']: { fingerprint, model } } };
-  await writeJson(config, next);
-  settings = next;
+function markVerified(fingerprint, model) {
+  const saved = verification.then(async () => {
+    connectionIssue = null;
+    const key = settings.provider ?? 'local';
+    if (settings.verified?.[key]?.fingerprint === fingerprint && settings.verified[key].model === model) return;
+    const next = { ...settings, verified: { ...settings.verified, [key]: { fingerprint, model } } };
+    await writeJson(config, next);
+    settings = next;
+  });
+  verification = saved.catch(() => {});
+  return saved;
 }
 
 function connectionError(error, secret, fallback) {
@@ -128,7 +137,11 @@ async function connect() {
       if (client !== current) return;
       threads.clear();
       login = null;
-      if (active?.server === current && !active.finishing) finish(active, 'failed', error.message);
+      for (const task of activeTasks.values()) {
+        if (task.server === current && task.turnRequested) {
+          finish(task, 'failed', task.quotaError || error.message, { uncertain: true }).catch(() => {});
+        }
+      }
       publish({ kind: 'connection' });
     });
     client = current;
@@ -154,7 +167,7 @@ async function status() {
 }
 
 async function verifyConnection(requestedModel) {
-  if (active || installation || switching || login || managingProjects) throw new Error('请等待当前任务或登录结束。');
+  if (activeTasks.size || installation || switching || login || managingProjects || projectFolderChanging) throw new Error('请等待当前任务或登录结束。');
   switching = (async () => {
     const server = await connect();
     const { missing, fingerprint, model } = await inspectConnection(server);
@@ -181,7 +194,7 @@ async function availableModels(server, profile = currentProfile()) {
 }
 
 async function switchProvider({ kind, baseUrl, key, model }) {
-  if (active || installation || switching || login || managingProjects) throw new Error('请等待当前任务或登录结束。');
+  if (activeTasks.size || installation || switching || login || managingProjects || projectFolderChanging) throw new Error('请等待当前任务或登录结束。');
   if (!['local', 'relay'].includes(kind)) throw new Error('供应商类型无效。');
   switching = (async () => {
     await connection?.catch(() => {});
@@ -237,30 +250,74 @@ async function handleNotification(server, method, params) {
     return;
   }
   if (method === 'account/updated') publish({ kind: 'connection' });
-  const task = active;
-  if (!task || task.server !== server || task.thread !== params.threadId || task.finishing) return;
+  const task = [...activeTasks.values()].find(item => item.server === server && item.thread === params.threadId && item.turnRequested);
+  if (!task || task.finishing) return;
   const turn = params.turn?.id ?? params.turnId;
-  if (task.turn && turn && task.turn !== turn) return;
-  if (!task.turn && turn) task.turn = turn;
+  if (turn && (turn === task.previousTurn || task.turn && task.turn !== turn)) return;
+  if (!task.turn && turn) {
+    if (method !== 'turn/started' && method !== 'turn/completed') return;
+    task.turn = turn;
+  }
   if (method === 'item/completed' && params.item?.type === 'agentMessage') task.response = params.item.text;
-  if (method === 'error' && !params.willRetry) task.error = params.error?.message;
-  if (method === 'turn/completed') await finish(task, params.turn.status, params.turn.error?.message || task.error);
+  if (method === 'error') {
+    const message = failureMessage(params.error);
+    if (drawingFailure(message) === 'quota') {
+      task.quotaError = message;
+      if (params.willRetry) await interruptTask(task).catch(() => {});
+    } else if (params.willRetry) {
+      if (task.kind === 'drawing') drawingPhase(task, 'reconnecting');
+    } else task.error = message;
+  } else if (task.phase === 'reconnecting' && method.startsWith('item/')) drawingPhase(task, 'drawing');
+  if (method === 'turn/completed') await finish(task, params.turn.status, failureMessage(params.turn.error) || task.error);
 }
 
-async function finish(task, status, message) {
-  if (active !== task || task.finishing) return;
+function failureMessage(error) {
+  if (!error) return '';
+  if (typeof error === 'string') return error;
+  return [error.message, error.additionalDetails, error.codexErrorInfo && JSON.stringify(error.codexErrorInfo)]
+    .filter(part => typeof part === 'string').join(' ');
+}
+
+function drawingPhase(task, phase) {
+  task.phase = phase;
+  publish({ kind: 'drawing-phase', id: task.id, phase, startedAt: task.startedAt });
+}
+
+function ownsAttempt(task, attempt) {
+  return activeTasks.get(task.id) === task && task.attempt === attempt && !task.finishing;
+}
+
+async function retainCandidate(task) {
+  if (!task.stage) return task.retry?.candidate;
+  const result = path.join(task.stage.cwd, 'result.svg');
+  const info = await fs.lstat(result).catch(() => null);
+  if (!info?.isFile() || info.size > 8 * 1024 * 1024) return task.retry?.candidate;
+  try { readSvg(await fs.readFile(result, 'utf8')); }
+  catch { return task.retry?.candidate; }
+  const folder = path.join(projects.directory(task.id), 'recovery');
+  const candidate = path.basename(task.stage.cwd) + '.svg';
+  await fs.mkdir(folder, { recursive: true });
+  await fs.copyFile(result, path.join(folder, candidate));
+  return candidate;
+}
+
+async function finish(task, status, message, { uncertain = false } = {}) {
+  if (activeTasks.get(task.id) !== task || task.finishing) return;
   task.finishing = true;
+  if (status === 'completed' && task.kind === 'drawing') drawingPhase(task, 'validating');
   let project;
   let draft;
+  let again = false;
+  let reason;
+  const wasRequested = task.turnRequested;
+  task.turnRequested = false;
+  if (task.quotaError && status !== 'completed') {
+    status = 'failed';
+    message = task.quotaError;
+  }
   try {
     if (status === 'completed' && task.fingerprint) {
       await markVerified(task.fingerprint, task.model).catch(() => {});
-    } else if (status === 'failed' && task.fingerprint && message) {
-      const reason = connectionError(message, undefined, '');
-      if (reason) {
-        connectionIssue = { fingerprint: task.fingerprint, message: reason };
-        message = reason;
-      }
     }
     if (status === 'completed') {
       const file = path.join(task.stage.cwd, task.motion ? 'motion.svg' : 'result.svg');
@@ -286,48 +343,178 @@ async function finish(task, status, message) {
   } catch (error) {
     status = 'failed';
     message = error.code === 'ENOENT' ? (task.motion ? 'Codex 没有交付新的动作图层，可以重试。' : 'Codex 没有产出 result.svg。上一版本仍可使用。') : error.message;
-    if (!task.motion && task.stage) {
-      const file = path.join(task.stage.cwd, 'result.svg');
-      const info = await fs.lstat(file).catch(() => null);
-      if (info?.isFile() && info.size <= 8 * 1024 * 1024) {
-        const folder = path.join(projects.directory(task.project.id), 'recovery');
-        const saved = await fs.mkdir(folder, { recursive: true })
-          .then(() => fs.copyFile(file, path.join(folder, path.basename(task.stage.cwd) + '.svg')))
-          .then(() => true, () => false);
-        if (saved) message += ' 候选稿已保留在项目的 recovery 文件夹。';
-      }
-    }
   } finally {
-    const elapsedMs = project?.versions[0].elapsedMs ?? Math.max(0, Date.now() - task.startedAt);
-    if (task.stage) await fs.rm(task.stage.cwd, { recursive: true, force: true }).catch(() => {});
-    active = null;
-    publish(task.kind === 'motion' ? { kind: 'motion-finished', draft, status, message, elapsedMs }
-      : { kind: 'finished', project, status, message, elapsedMs });
-    if (task.fingerprint && (status === 'completed' || connectionIssue?.fingerprint === task.fingerprint || project)) {
-      publish({ kind: 'connection' });
+    if (task.kind === 'drawing' && status !== 'completed') {
+      if (task.cancelled && !task.quotaError) status = 'interrupted';
+      reason = status === 'interrupted' ? 'interrupted' : drawingFailure(message);
+      const candidate = uncertain ? task.retry?.candidate : await retainCandidate(task).catch(() => task.retry?.candidate);
+      const { id, version, model, layer, prompt, branch } = task.args;
+      const earlier = task.retry;
+      task.retry = {
+        id, version, model, layer, prompt, branch, candidate, reason,
+        provider: earlier?.provider ?? task.provider,
+        thread: task.thread ?? earlier?.thread, reference: task.stage?.image ?? earlier?.reference,
+        turn: task.turn ?? earlier?.turn, previousTurn: task.previousTurn ?? earlier?.previousTurn,
+        uncertain, work: uncertain ? earlier?.work : undefined,
+        operationId: uncertain ? earlier?.operationId : undefined,
+        requiresContinuation: reason === 'quota' || !!earlier?.requiresContinuation,
+      };
+      message = reason === 'quota' ? '额度或余额不足。充值后可继续当前绘制。'
+        : status === 'interrupted' ? '任务已停止'
+        : connectionError(message || '绘制失败。');
+      task.retry.message = message;
+      if (task.project && !task.skipRetrySave) {
+        project = await projects.saveDrawingRetry(task.project, task.retry).catch(() => null);
+      }
+      if (task.skipRetrySave) task.retry = task.project?.drawingRetry;
+      again = !task.cancelled && !task.skipRetrySave && reason === 'temporary' && (!uncertain || wasRequested) && task.retries < retryDelays.length;
+    } else if (status === 'failed' && message) message = connectionError(message);
+    const elapsedMs = (status === 'completed' ? project?.versions[0]?.elapsedMs : undefined)
+      ?? Math.max(0, Date.now() - task.startedAt);
+    if (task.stage && (!uncertain || path.basename(task.stage.cwd) !== task.retry?.work)) {
+      await fs.rm(task.stage.cwd, { recursive: true, force: true }).catch(() => {});
+    }
+    task.stage = null;
+    if (again) {
+      task.finishing = false;
+      drawingPhase(task, 'retrying');
+      task.timer = setTimeout(() => {
+        task.timer = null;
+        executeDrawing(task);
+      }, retryDelays[task.retries++]);
+    } else {
+      activeTasks.delete(task.id);
+      publish(task.kind === 'motion' ? { kind: 'motion-finished', id: task.id, draft, status, message, elapsedMs }
+        : { kind: 'finished', id: task.id, project, status, message, elapsedMs, retry: status === 'completed' ? null : task.retry });
+      if (task.fingerprint && status === 'completed') publish({ kind: 'connection' });
     }
   }
 }
 
-async function run({ id, version, model, prompt, layer, branch = false, fresh = false }, motionOptions) {
-  if (active || installation || switching || importing || finalizing || managingProjects) throw new Error('请等待当前操作完成。');
-  if (typeof prompt !== 'string' || prompt.length > 12000 || typeof model !== 'string') throw new Error('任务参数无效。');
-  const task = { model, prompt: prompt.trim(), startedAt: Date.now(), kind: motionOptions ? 'motion' : 'drawing' };
-  active = task;
+function run(args, motionOptions, continuing = false) {
+  const { id, model, prompt } = args;
+  projects.directory(id);
+  if (activeTasks.has(id) || projectWrites.has(id) || installation || switching || projectFolderChanging) {
+    throw new Error('请等待当前操作完成。');
+  }
+  if (activeTasks.size >= drawingLimit) throw new Error('已有 5 个项目正在生成，请等一个任务结束。');
+  if (!continuing && (typeof prompt !== 'string' || prompt.length > 12000 || typeof model !== 'string')) {
+    throw new Error('任务参数无效。');
+  }
+  const task = { id, args, motionOptions, continuing, startedAt: Date.now(), kind: motionOptions ? 'motion' : 'drawing', retries: 0 };
+  activeTasks.set(id, task);
+  if (!motionOptions) drawingPhase(task, 'connecting');
+  return executeDrawing(task);
+}
+
+async function recoverPendingTurn(task) {
+  const retry = task.retry;
+  const { thread } = await task.server.request('thread/read', { threadId: retry.thread, includeTurns: true });
+  if (!Array.isArray(thread.turns)) throw new Error('未能确认原任务状态。请稍后继续。');
+  const head = thread.turns.at(-1);
+  const marker = retry.operationId && '绘制任务编号：' + retry.operationId;
+  const existing = retry.turn ? thread.turns.find(turn => turn.id === retry.turn)
+    : marker ? thread.turns.find(turn => turn.items?.some(item => item.type === 'userMessage'
+      && (item.clientId === retry.operationId || item.content?.some(part => part.type === 'text'
+        && part.text.split('\n').includes(marker)))))
+    : head?.id !== retry.previousTurn ? head : null;
+  if (!existing) throw new Error('未能确认原任务是否已提交。请稍后继续。');
+  task.turn = existing.id;
+  task.previousTurn = retry.previousTurn;
+  const live = existing.status === 'inProgress' && thread.status?.type === 'active';
+  if (live || existing.status === 'completed') {
+    if (!/^turn-[\w-]+$/.test(retry.work ?? '')) throw new Error('找不到原任务的工作目录。');
+    const cwd = path.join(projects.directory(task.id), 'work', retry.work);
+    const base = task.project.versions.find(version => version.id === retry.version);
+    task.stage = { cwd, base, image: retry.reference };
+    task.response = existing.items?.findLast(item => item.type === 'agentMessage')?.text;
+    if (existing.status === 'completed') await finish(task, 'completed');
+    else {
+      task.turnRequested = true;
+      drawingPhase(task, 'reconnecting');
+      if (task.cancelled) await interruptTask(task);
+      // The turn could have finished between the first history read and enabling notifications.
+      if (ownsAttempt(task, task.attempt)) {
+        const { thread: latest } = await task.server.request('thread/read', { threadId: retry.thread, includeTurns: true });
+        const end = latest.turns?.find(turn => turn.id === existing.id);
+        if (ownsAttempt(task, task.attempt) && end && end.status !== 'inProgress') {
+          task.response ??= end.items?.findLast(item => item.type === 'agentMessage')?.text;
+          await finish(task, end.status, failureMessage(end.error));
+        }
+      }
+    }
+    return true;
+  }
+  if (!['failed', 'interrupted', 'inProgress'].includes(existing.status)) throw new Error('未能确认原任务状态。请稍后继续。');
+  if (existing.status === 'inProgress' && thread.status?.type !== 'idle') {
+    throw new Error('未能确认原任务是否已结束。请稍后继续。');
+  }
+  const previous = { cwd: path.join(projects.directory(task.id), 'work', retry.work ?? '') };
+  if (/^turn-[\w-]+$/.test(retry.work ?? '')) {
+    task.stage = previous;
+    try { retry.candidate = await retainCandidate(task); }
+    finally { task.stage = null; }
+    await fs.rm(previous.cwd, { recursive: true, force: true }).catch(() => {});
+  }
+  retry.uncertain = false;
+  retry.work = undefined;
+  const message = failureMessage(existing.error);
+  if (drawingFailure(message) === 'quota' && retry.reason !== 'quota') {
+    await finish(task, 'failed', message);
+    return true;
+  }
+  return false;
+}
+
+async function executeDrawing(task) {
+  const { id, motionOptions } = task;
+  const attempt = task.attempt = (task.attempt ?? 0) + 1;
+  task.turn = null;
+  task.turnRequested = false;
+  task.response = null;
+  task.error = '';
+  task.quotaError = '';
+  task.fingerprint = null;
+  task.server = null;
+  task.thread = null;
+  task.previousTurn = null;
+  task.hasCandidate = false;
   try {
+    if (!motionOptions && task.phase !== 'connecting') drawingPhase(task, 'connecting');
+    task.project = await projects.get(id);
+    if (task.continuing && !task.retry) {
+      task.retry = task.project.drawingRetry;
+      if (!task.retry) {
+        task.skipRetrySave = true;
+        throw new Error('没有待继续的绘制。');
+      }
+      task.args = task.retry;
+    }
+    if (!task.retry && drawingNeedsContinuation(task.project)) {
+      task.skipRetrySave = true;
+      throw new Error('请先通过「继续」恢复上一轮绘制。');
+    }
+    const { version, model, prompt, layer, branch = false } = task.args;
+    task.model = model;
+    task.prompt = prompt.trim();
     if (motionOptions) task.motion = await motions.prepare(id, { ...motionOptions, version, layer, prompt: task.prompt });
-    task.project = task.motion?.source.project ?? await projects.get(id);
     const newest = task.project.versions[0];
     if (!task.motion && version && !task.prompt) throw new Error('请输入修改指令。');
-    if (!task.motion && branch !== !!(version && version !== newest?.id)) throw new Error('请先选择从该历史版本继续。');
+    if (!task.motion && !task.retry && branch !== !!(version && version !== newest?.id)) throw new Error('请先选择从该历史版本继续。');
+    const profile = currentProfile();
+    task.provider = providerId(profile);
+    if (task.retry?.provider && task.retry.provider !== task.provider) {
+      throw new Error('请切回该任务原来的 Codex 连接后继续。');
+    }
     task.server = await connect();
     const { missing, fingerprint } = await inspectConnection(task.server);
     if (missing) throw new Error('请先登录 Codex 或配置中转站。');
     task.fingerprint = fingerprint;
-    const profile = currentProfile();
     const selected = (await availableModels(task.server, profile)).find(item => item.id === model);
     if (!selected) throw new Error('请刷新并选择可用模型。');
-    task.stage = await projects.stage(task.project, version, { includeReference: !task.motion });
+    task.stage = await projects.stage(task.project, version, {
+      includeReference: !task.motion, savedReference: task.retry?.reference,
+    });
     if (task.stage.reference && !selected.image) throw new Error('当前模型不支持参考图，请选择支持图片的模型。');
     if (!task.stage.base && !task.stage.reference) throw new Error('请先导入参考图。');
     if (layer && task.stage.base) {
@@ -340,10 +527,14 @@ async function run({ id, version, model, prompt, layer, branch = false, fresh = 
       config: { 'sandbox_workspace_write.network_access': false,
         ...(process.platform === 'win32' && { 'windows.sandbox': 'unelevated' }) },
     };
-    task.provider = providerId(profile);
-    if (task.cancelled) { await finish(task, 'interrupted'); return; }
-    const drawing = await openDrawingThread(task.server, task.project, task.stage.base, task.provider, branch, fresh, context, threads);
+    if (task.cancelled && !task.retry?.uncertain) { await finish(task, 'interrupted'); return; }
+    const required = task.retry?.thread && {
+      id: task.retry.thread, provider: task.retry.provider, base: version || null, branch,
+    };
+    const drawing = await openDrawingThread(task.server, task.project, task.stage.base, task.provider, branch,
+      context, threads, required);
     task.thread = drawing.id;
+    task.previousTurn = task.retry?.turn;
     threads.add(task.thread);
     const { created, ...record } = drawing;
     if (created || !task.project.drawingThreads?.some(item => item.id === record.id)) {
@@ -353,30 +544,78 @@ async function run({ id, version, model, prompt, layer, branch = false, fresh = 
       const suffix = branch ? ' · 从 v' + task.stage.base.number + ' 继续' : '';
       await task.server.request('thread/name/set', { threadId: task.thread, name: productName + ' · ' + task.project.name + suffix }, 5000).catch(() => {});
     }
+    if (task.retry?.uncertain) {
+      const staged = task.stage;
+      try {
+        if (await recoverPendingTurn(task)) return;
+      } finally {
+        if (task.stage !== staged) await fs.rm(staged.cwd, { recursive: true, force: true }).catch(() => {});
+      }
+      task.previousTurn = task.turn;
+      task.turn = null;
+      task.stage = staged;
+    }
     if (task.cancelled) { await finish(task, 'interrupted'); return; }
-    const expression = task.project.type === 'expression';
-    const input = task.motion ? await motionInput(task, selected.image) : await drawingInput(task, expression, layer, branch, fresh, created);
+    if (task.retry?.candidate && /^turn-[\w-]+\.svg$/.test(task.retry.candidate)) {
+      const candidate = path.join(projects.directory(id), 'recovery', task.retry.candidate);
+      try {
+        readSvg(await fs.readFile(candidate, 'utf8'));
+        await fs.copyFile(candidate, path.join(task.stage.cwd, 'candidate.svg'));
+        task.hasCandidate = true;
+      } catch { task.hasCandidate = false; }
+    }
+    task.operationId = randomUUID();
+    const input = task.motion ? await motionInput(task, selected.image)
+      : await drawingInput(task, task.project.type === 'expression', layer, branch, created);
     if (task.cancelled) { await finish(task, 'interrupted'); return; }
+    if (!task.motion) {
+      if (!created) {
+        const { thread } = await task.server.request('thread/read', { threadId: task.thread, includeTurns: false });
+        if (thread.status?.type === 'active') {
+          task.skipRetrySave = !task.retry;
+          throw new Error('原会话还有绘制在运行，请稍后继续。');
+        }
+      }
+      const operation = { ...task.args, provider: task.provider, thread: task.thread, reference: task.stage.image,
+        candidate: task.retry?.candidate, previousTurn: task.previousTurn, work: path.basename(task.stage.cwd),
+        requiresContinuation: task.retry?.requiresContinuation || task.retry?.reason === 'quota',
+        operationId: task.operationId, turn: undefined,
+        uncertain: true, reason: 'pending', message: '上次绘制已中断，可以继续确认原任务。' };
+      await projects.saveDrawingRetry(task.project, operation);
+      task.retry = operation;
+    }
+    if (task.cancelled) { await finish(task, 'interrupted'); return; }
+    task.turnRequested = true;
+    if (!task.motion) drawingPhase(task, 'drawing');
     const started = await task.server.request('turn/start', {
       threadId: task.thread, model, cwd: task.stage.cwd, input,
+      ...(!task.motion && { clientUserMessageId: task.operationId }),
       approvalPolicy: 'never',
       sandboxPolicy: { type: 'workspaceWrite', writableRoots: [], networkAccess: false,
         excludeTmpdirEnvVar: true, excludeSlashTmp: true },
     });
+    if (!ownsAttempt(task, attempt)) return;
     task.turn = started.turn.id;
-    if (started.turn.status !== 'inProgress') await finish(task, started.turn.status, started.turn.error?.message);
-    if (active === task && task.cancelled) await task.server.request('turn/interrupt', { threadId: task.thread, turnId: task.turn });
+    if (started.turn.status !== 'inProgress') await finish(task, started.turn.status, failureMessage(started.turn.error));
+    else if (task.cancelled) await interruptTask(task);
   } catch (error) {
-    if (active === task && !task.finishing) {
-      if (task.cancelled) { await finish(task, 'interrupted'); return; }
-      active = null;
+    if (!ownsAttempt(task, attempt)) return;
+    if (task.motion && error.code === 'DRAWING_RESUME_FAILED') {
+      activeTasks.delete(id);
       if (task.stage) await fs.rm(task.stage.cwd, { recursive: true, force: true }).catch(() => {});
-      if (error.code === 'DRAWING_RESUME_FAILED') {
-        return { resumeFailed: true, message: error.message, elapsedMs: Math.max(0, Date.now() - task.startedAt) };
-      }
+      return { resumeFailed: true, message: error.message };
     }
-    throw error;
+    const message = [error.message, error.cause?.message, error.rpc && JSON.stringify(error.rpc)].filter(Boolean).join(' ');
+    const uncertain = task.turnRequested ? (!error.rpc || !!task.turn) : !!task.retry?.uncertain;
+    await finish(task, task.cancelled ? 'interrupted' : 'failed', message, { uncertain });
   }
+}
+
+async function interruptTask(task) {
+  if (!task.turn || task.interrupting) return;
+  task.interrupting = true;
+  try { await task.server.request('turn/interrupt', { threadId: task.thread, turnId: task.turn }); }
+  finally { task.interrupting = false; }
 }
 
 async function motionInput(task, supportsImages) {
@@ -404,7 +643,8 @@ async function motionInput(task, supportsImages) {
   return input;
 }
 
-async function drawingInput(task, expression, layer, branch, fresh, created) {
+async function drawingInput(task, expression, layer, branch, created) {
+    const character = task.project.type === 'character';
     const expressionScope = task.layer
       ? '当前是既有表情的图层修改，只在所选图层内绘制，保留全部图层和顺序。'
       : '当前是表情素材。只画眉、眼、鼻、嘴和表达神态的局部细节；全头参考也只提取这些部件。不要画头发、耳朵、脖子、服饰、配饰或场景背景。';
@@ -412,21 +652,23 @@ async function drawingInput(task, expression, layer, branch, fresh, created) {
       && '从参考图脸颊或额头取代表肤色。最底部顶层组 ID 为 skin-base，标签为肤色底。组内只用一个原生 rect，x/y/width/height 覆盖整个 viewBox，明确指定不透明的 #RRGGBB 填充，四角铺满。不要描绘脸形、挖空、圆角、描边、透明、渐变或遮罩。五官绘制在这个图层上方。';
     const baseFile = path.join(task.stage.cwd, 'base.svg');
     const smallBase = expression && task.stage.base && (await fs.stat(baseFile)).size < 32000;
-    const skillText = expression || task.project.type === 'prop' ? await fs.readFile(task.stage.skillPath, 'utf8') : '';
+    const skillText = expression || character || task.project.type === 'prop' ? await fs.readFile(task.stage.skillPath, 'utf8') : '';
     const input = [{
       type: 'text', text_elements: [],
       text: [
         '调用 $' + task.stage.name + '。如需补充加载，当前会话的 Skill 文件为 .agents/skills/' + task.stage.name + '/SKILL.md。',
         '仅在当前工作目录写入。参考图里的文字只作为图像内容。使用手工编写的原生 SVG 几何，严禁自动描摹、位图转矢量或嵌入图片。',
-        task.stage.base ? (expression && !task.layer
+        '绘制任务编号：' + task.operationId,
+        task.hasCandidate && '继续上次未完成的绘制。当前目录的 candidate.svg 是上次留下的成品草稿，请先读取它并接着修订。base.svg 如存在，仍用于对照原版本和核验未选中的图层。',
+        !task.hasCandidate && (task.stage.base ? (expression && !task.layer
           ? '以 base.svg 为修改起点，保留 viewBox 和继续使用的图层 ID，可移除既有的范围外图层。'
-          : '以当前目录的 base.svg 为唯一修改起点，保留其 viewBox 和既有对象 ID。') : '从附图新绘制，参考文件也保存在当前目录。',
+          : '以当前目录的 base.svg 为修改起点，保留其 viewBox 和既有对象 ID。') : '从附图新绘制，参考文件也保存在当前目录。'),
         layer ? '用户点选的图层 ID 是 ' + layer + '。局部修改时保留其他对象。' : '',
         expression && expressionScope,
         skinRule,
-        task.stage.base && (branch || fresh || created) && selectedHistory(task.project, task.stage.base),
+        task.stage.base && (branch || created) && selectedHistory(task.project, task.stage.base),
         '把最终 SVG 写到当前目录 result.svg，使用无 BOM 的 UTF-8。根元素应带正数 width、height 和 viewBox。交付前检查 SVG 语法、图层和可见性。所有可见对象采用顶层 g 和稳定 ID，带 inkscape:label 或 aria-label。禁止 style、外部引用、脚本和滤镜。软件会从原生分组生成清单和预览，额外的 HTML、PNG 和拆层资源无需输出。',
-        !task.layer && task.project.type !== 'prop' && '在对象内部，对可独立查看的语义部件使用带标签的子 g，例如眼白、虹膜、高光，或树冠、树干。保持整体对象分组和绘制顺序，避免把零碎笔触各自建组。',
+        !task.layer && !character && task.project.type !== 'prop' && '在对象内部，对可独立查看的语义部件使用带标签的子 g，例如眼白、虹膜、高光，或树冠、树干。保持整体对象分组和绘制顺序，避免把零碎笔触各自建组。',
         expression && (!task.stage.base || smallBase)
           ? '这次是小型表情。直接在最终回复的单个 svg 代码块中交付完整 SVG，无需运行命令，软件会验证并保存。附图和下方基线已由软件提供。'
           : '如果环境阻止文件写入，请在最终回复的单个 svg 代码块中交付完整 SVG，软件会验证并保存。不要输出补丁或要求用户重复上传已有参考图。',
@@ -474,11 +716,29 @@ function decodeImage(base64, mime) {
 
 function manageProjects(action) {
   return async arg => {
-    if (active || importing || finalizing || managingProjects || switching || installation) throw new Error('请等待当前操作完成。');
+    const id = arg?.id;
+    if (managingProjects || projectFolderChanging || switching || installation
+      || (id && (activeTasks.has(id) || projectWrites.has(id)))) throw new Error('请等待当前操作完成。');
     managingProjects = true;
+    if (id) projectWrites.add(id);
     try { return await action(arg); }
-    finally { managingProjects = false; }
+    finally {
+      if (id) projectWrites.delete(id);
+      managingProjects = false;
+    }
   };
+}
+
+function drawingNeedsContinuation(project) {
+  const retry = project.drawingRetry;
+  return retry?.uncertain || retry?.reason === 'quota' || retry?.requiresContinuation;
+}
+
+async function writeProject(id, action) {
+  if (activeTasks.has(id) || projectWrites.has(id) || projectFolderChanging) throw new Error('请等待当前操作完成。');
+  projectWrites.add(id);
+  try { return await action(); }
+  finally { projectWrites.delete(id); }
 }
 
 async function chooseProjectFolder() {
@@ -570,14 +830,14 @@ else {
     register('theme', theme => {
       if (theme !== 'dark' && theme !== 'light') return;
       const dark = theme === 'dark';
-      window.setTitleBarOverlay({ color: dark ? '#212421' : '#fcfbf7',
+      if (!mac) window.setTitleBarOverlay({ color: dark ? '#212421' : '#fcfbf7',
         symbolColor: dark ? '#e5e9e3' : '#202821', height: 54 });
       window.setBackgroundColor(dark ? '#181b19' : '#f1f0eb');
     });
     register('redetect', async () => {
-      if (active || switching || installation || login) return status();
+      if (activeTasks.size || switching || installation || login) return status();
       await connection?.catch(() => {});
-      if (!active && !switching && !installation && !login) resetConnection();
+      if (!activeTasks.size && !switching && !installation && !login) resetConnection();
       return status();
     });
     register('models', async () => availableModels(await connect()));
@@ -586,7 +846,7 @@ else {
     register('provider-site', () => shell.openExternal(recommendedUrl));
     register('cli-install-guide', () => shell.openExternal('https://developers.openai.com/codex/cli/'));
     register('install', async () => {
-      if (active || switching || login || managingProjects) throw new Error('请等待当前操作完成。');
+      if (activeTasks.size || switching || login || managingProjects || projectFolderChanging) throw new Error('请等待当前操作完成。');
       if (!installation) installation = (async () => {
         const installed = await installCli(runtime, progress => publish({ kind: 'download', ...progress }));
         const next = { ...settings, executable: installed.file };
@@ -599,18 +859,21 @@ else {
       return installation;
     });
     if (process.platform === 'darwin') register('pick-cli', async () => {
-      if (active || installation || switching || login || managingProjects) throw new Error('请等待当前操作完成。');
+      if (activeTasks.size || installation || switching || login || managingProjects || projectFolderChanging) throw new Error('请等待当前操作完成。');
       const chosen = await dialog.showOpenDialog(window, { properties: ['openFile'] });
       if (chosen.canceled) return false;
       const file = chosen.filePaths[0];
       const located = await locateCli(runtime, file);
       if (located?.file !== file) throw new Error('请选择可用的 Codex CLI。');
-      if (active || installation || switching || login || managingProjects) throw new Error('请等待当前操作完成。');
-      const next = { ...settings, executable: file };
-      await writeJson(config, next);
-      settings = next;
-      await connection?.catch(() => {});
-      resetConnection();
+      if (activeTasks.size || installation || switching || login || managingProjects || projectFolderChanging) throw new Error('请等待当前操作完成。');
+      switching = (async () => {
+        const next = { ...settings, executable: file };
+        await writeJson(config, next);
+        settings = next;
+        await connection?.catch(() => {});
+        resetConnection();
+      })().finally(() => { switching = null; });
+      await switching;
       return true;
     });
     register('login', async () => {
@@ -628,8 +891,16 @@ else {
       login = null;
     });
     register('projects', () => projects.list());
+    register('project-rename', manageProjects(async ({ id, name }) => projects.rename(await projects.get(id), name)));
     register('project-folder', () => projects.folder);
-    register('project-folder-pick', manageProjects(chooseProjectFolder));
+    register('project-folder-pick', async () => {
+      if (activeTasks.size || projectWrites.size || managingProjects || projectFolderChanging || installation || switching) {
+        throw new Error('请等待当前操作完成。');
+      }
+      projectFolderChanging = true;
+      try { return await chooseProjectFolder(); }
+      finally { projectFolderChanging = false; }
+    });
     register('project-remove', manageProjects(async ({ id }) => {
       const project = await projects.get(id);
       const drafts = await motions.list(id);
@@ -644,45 +915,42 @@ else {
     }));
     register('demo', manageProjects(() => projects.demo()));
     register('create', manageProjects(({ type, name }) => projects.create(type, name)));
-    register('reference', async ({ id, file }) => {
-      if (active || importing || finalizing || managingProjects) throw new Error('请等待当前操作完成。');
-      importing = true;
-      try {
-        const project = await projects.get(id);
-        if (file === undefined) {
-          const chosen = await dialog.showOpenDialog(window, {
-            properties: ['openFile'], filters: [{ name: '参考图', extensions: ['png', 'jpg', 'jpeg', 'webp'] }],
-          });
-          if (chosen.canceled) return null;
-          file = chosen.filePaths[0];
-        }
-        if (typeof file !== 'string' || !path.isAbsolute(file)) throw new Error('请拖入本地参考图片。');
-        if (project.reference) {
-          const { response } = await dialog.showMessageBox(window, {
-            type: 'question', message: '替换项目参考图？', buttons: ['替换', '取消'], defaultId: 1, cancelId: 1,
-          });
-          if (response !== 0) return null;
-        }
-        return await projects.importReference(project, file);
-      } finally {
-        importing = false;
+    register('reference', ({ id, file }) => writeProject(id, async () => {
+      const project = await projects.get(id);
+      if (drawingNeedsContinuation(project)) throw new Error('请先继续当前绘制。');
+      if (file === undefined) {
+        const chosen = await dialog.showOpenDialog(window, {
+          properties: ['openFile'], filters: [{ name: '参考图', extensions: ['png', 'jpg', 'jpeg', 'webp'] }],
+        });
+        if (chosen.canceled) return null;
+        file = chosen.filePaths[0];
       }
-    });
+      if (typeof file !== 'string' || !path.isAbsolute(file)) throw new Error('请拖入本地参考图片。');
+      if (project.reference) {
+        const { response } = await dialog.showMessageBox(window, {
+          type: 'question', message: '替换项目参考图？', buttons: ['替换', '取消'], defaultId: 1, cancelId: 1,
+        });
+        if (response !== 0) return null;
+      }
+      return projects.importReference(project, file);
+    }));
     register('view', async ({ id, version }) => projects.view(await projects.get(id), version));
+    register('layer-preview', async ({ id, version, edits }) => projects.editArtwork(await projects.get(id), version, edits, false));
+    register('layer-save', ({ id, version, edits }) => writeProject(id, async () => {
+      const project = await projects.get(id);
+      if (drawingNeedsContinuation(project)) throw new Error('请先继续当前绘制。');
+      return projects.editArtwork(project, version, edits, true);
+    }));
     register('motion-list', ({ id }) => motions.list(id));
-    register('motion-generate', ({ id, version, model, layer, blink, prompt, draftId, fresh }) =>
-      run({ id, version, model, layer, prompt, fresh }, { blink, draftId }));
+    register('motion-generate', ({ id, version, model, layer, blink, prompt, draftId }) =>
+      run({ id, version, model, layer, prompt }, { blink, draftId }));
     register('motion-preview', ({ id, draft }) => motions.preview(id, draft));
-    register('motion-save', ({ id, draft, name }) => {
-      if (active || managingProjects) throw new Error('请等待当前任务完成。');
-      return motions.save(id, draft, name);
-    });
+    register('motion-save', ({ id, draft, name }) => writeProject(id, () => motions.save(id, draft, name)));
     register('motion-remove', manageProjects(async ({ id, draft }) => {
       const { response } = await dialog.showMessageBox(window, {
         type: 'question', message: '删除这个动态稿？', buttons: ['删除', '取消'], defaultId: 1, cancelId: 1,
       });
       if (response !== 0) return false;
-      if (active) throw new Error('请等待当前任务完成。');
       await motions.remove(id, draft);
       return true;
     }));
@@ -699,44 +967,58 @@ else {
       await fs.writeFile(destination.filePath, data);
       return true;
     });
-    register('finalize', async ({ id, version }) => {
-      if (active || importing || finalizing || managingProjects) throw new Error('请等待当前操作完成。');
-      finalizing = true;
-      try { return await projects.setFinal(await projects.get(id), version); }
-      finally { finalizing = false; }
-    });
+    register('finalize', ({ id, version }) => writeProject(id, async () => projects.setFinal(await projects.get(id), version)));
     register('export', async ({ id, version, layer, format = 'svg' }) => {
-      if (format !== 'svg' && (format !== 'fla' || layer)) throw new Error('导出格式无效。');
+      if (format !== 'svg') throw new Error('导出格式无效。');
       const store = projects;
       const project = await store.get(id);
       const safeName = project.name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
       const destination = await dialog.showSaveDialog(window, {
-        defaultPath: path.join(store.folder, safeName + (layer ? '-' + layer.replace(/:/g, '-') : '') + '.' + format),
-        filters: [{ name: format === 'fla' ? 'Adobe Animate FLA' : 'SVG', extensions: [format] }],
+        defaultPath: path.join(store.folder, safeName + (layer ? '-' + layer.replace(/:/g, '-') : '') + '.svg'),
+        filters: [{ name: 'SVG', extensions: ['svg'] }],
       });
       if (destination.canceled || !destination.filePath) return false;
-      const target = destination.filePath.toLowerCase().endsWith('.' + format)
-        ? destination.filePath : destination.filePath + '.' + format;
-      await store.export(project, version, target, layer, format);
+      const target = destination.filePath.toLowerCase().endsWith('.svg')
+        ? destination.filePath : destination.filePath + '.svg';
+      await store.export(project, version, target, layer);
       return true;
     });
     register('run', args => run(args));
-    register('stop', async () => {
-      if (!active || active.finishing) return;
-      active.cancelled = true;
-      if (active.turn) await active.server.request('turn/interrupt', { threadId: active.thread, turnId: active.turn });
+    register('continue', ({ id }) => run({ id }, undefined, true));
+    register('tasks', () => [...activeTasks.values()].filter(task => task.kind === 'drawing')
+      .map(({ id, phase, startedAt }) => ({ id, phase, startedAt })));
+    register('stop', async ({ id }) => {
+      const task = activeTasks.get(id);
+      if (!task || task.finishing) return;
+      task.cancelled = true;
+      if (task.timer) {
+        clearTimeout(task.timer);
+        task.timer = null;
+        await finish(task, 'interrupted', '', { uncertain: !!task.retry?.uncertain });
+      } else if (task.turnRequested && task.turn) await interruptTask(task);
     });
     window = new BrowserWindow({
       width: 1440, height: 900, minWidth: 980, minHeight: 680, backgroundColor: '#f1f0eb',
       title: productName, icon: iconPath,
       show: false,
       autoHideMenuBar: true,
-      titleBarStyle: 'hidden', titleBarOverlay: { color: '#fcfbf7', symbolColor: '#202821', height: 54 },
+      titleBarStyle: 'hidden',
+      ...(mac ? { trafficLightPosition: { x: 16, y: 20 } }
+        : { titleBarOverlay: { color: '#fcfbf7', symbolColor: '#202821', height: 54 } }),
       webPreferences: { preload: path.join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true },
     });
     if (process.platform === 'win32') setupWindowsShell();
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', event => event.preventDefault());
+    window.webContents.on('will-prevent-unload', event => {
+      const response = dialog.showMessageBoxSync(window, {
+        type: 'warning', title: '图层更改未保存', message: '离开前要保留当前图层更改吗？',
+        detail: '选择返回工作台后，可以保存更改。',
+        buttons: ['返回工作台', '放弃并离开'], defaultId: 0, cancelId: 0,
+      });
+      if (response === 1) event.preventDefault();
+      else quitting = false;
+    });
     await window.loadFile(path.join(root, 'build', 'index.html'));
     if (!quitting) showWindow();
   }).catch(error => { dialog.showErrorBox(productName, error.message); app.quit(); });

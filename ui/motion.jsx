@@ -24,7 +24,6 @@ export function MotionEditor({ project, version, layers, svg, model, connectionA
   const [busy, setBusy] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [stopping, setStopping] = useState(false);
-  const [resumeFailed, setResumeFailed] = useState(false);
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
   const [playing, setPlaying] = useState(false);
@@ -51,7 +50,6 @@ export function MotionEditor({ project, version, layers, svg, model, connectionA
     setLayer(next?.layer ?? findMouth(layers));
     setBlink(!!next?.eyes?.length);
     setPrompt('');
-    setResumeFailed(false);
   }
 
   useEffect(() => {
@@ -64,7 +62,7 @@ export function MotionEditor({ project, version, layers, svg, model, connectionA
     }).catch(error => { if (active) setError(errorText(error)); })
       .finally(() => { if (active) setLoading(false); });
     const unsubscribe = api.events(event => {
-      if (!active || event.kind !== 'motion-finished') return;
+      if (!active || event.kind !== 'motion-finished' || event.id !== project.id) return;
       setGenerating(false);
       setStopping(false);
       if (event.status !== 'completed' || !event.draft) {
@@ -127,22 +125,20 @@ export function MotionEditor({ project, version, layers, svg, model, connectionA
     });
   }
 
-  function generate(fresh = false) {
+  function generate() {
     if (locked || !canGenerate || !layer) return;
     if (!model) { close(); connectionAction(); return; }
     setError('');
     setStatus('');
-    setResumeFailed(false);
     setPlaying(false);
     setGenerating(true);
     (async () => {
       try {
         await persist();
         const result = await api['motion-generate']({ id: project.id, version, model, layer, blink,
-          prompt, draftId: draft?.id, fresh });
+          prompt, draftId: draft?.id });
         if (result?.resumeFailed) {
           setError(result.message);
-          setResumeFailed(true);
           setGenerating(false);
         }
       } catch (error) {
@@ -219,12 +215,11 @@ export function MotionEditor({ project, version, layers, svg, model, connectionA
               placeholder="例如：嘴张小一点，保留上唇高光" onChange={event => setPrompt(event.target.value)}/></label>
             {generating ? <div className="motion-generating" role="status"><span>Codex 正在绘制…</span><button type="button" className="button" disabled={stopping} onClick={() => {
               setStopping(true);
-              api.stop().catch(error => { setStopping(false); setError(errorText(error)); });
+              api.stop({ id: project.id }).catch(error => { setStopping(false); setError(errorText(error)); });
             }}>{stopping ? '正在停止…' : '停止'}</button></div>
               : <button type="button" className="button primary" disabled={!layer || locked || (dirty && !name.trim())} onClick={() => generate()}>
                 <Sparkles size={15}/>{!model ? '设置 Codex 模型' : draft?.artwork ? '重新生成' : '生成动态'}
               </button>}
-            {resumeFailed && <button className="button" disabled={locked} onClick={() => generate(true)}>新建项目会话后生成</button>}
           </div>}
           {!canGenerate && !draft && !loading && <p className="motion-placeholder muted">请先将一个表情版本设为定稿。</p>}
           <div className="motion-feedback" aria-live="polite">

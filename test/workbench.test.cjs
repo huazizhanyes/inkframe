@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
+const { createHash } = require('node:crypto');
 const os = require('node:os');
 const path = require('node:path');
 const { Projects } = require('../desktop/projects.cjs');
@@ -8,11 +9,36 @@ const { Codex } = require('../desktop/codex.cjs');
 const { readSvg, selectLayers, checkSkinBase } = require('../desktop/svg.cjs');
 const { openDrawingThread } = require('../desktop/drawing-threads.cjs');
 const { validatePose, poseRoots, framePoses, animatedSvg } = require('../desktop/motion.cjs');
-const { createFla } = require('../desktop/fla.cjs');
+const { createFla, createStaticFla } = require('../desktop/fla.cjs');
+const { drawingFailure } = require('../desktop/drawing-retry.cjs');
 const { latestRelease, releaseUrl } = require('../desktop/updates.cjs');
 const { unzipSync, strFromU8 } = require('fflate');
 
 const resources = path.join(__dirname, '..', 'resources');
+
+test('static FLA exports local SVG references as editable geometry', () => {
+  const contents = markup => strFromU8(unzipSync(createStaticFla(readSvg(
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 80 80">'
+    + markup + '</svg>'), '素材', 'test'))['DOMDocument.xml']);
+  const reference = contents('<defs><circle id="bead" cx="4" cy="5" r="3" transform="translate(2 3)"/></defs>'
+    + '<g id="necklaces" fill="#aa8855"><use href="#bead" x="9" y="12" opacity=".8" transform="scale(2)"/>'
+    + '<use xlink:href="#bead" x="40" fill="#ff0000"/></g>');
+  const expanded = contents('<g id="necklaces" fill="#aa8855"><g opacity=".8" transform="scale(2) translate(9 12)">'
+    + '<circle cx="4" cy="5" r="3" transform="translate(2 3)"/></g>'
+    + '<g transform="translate(40 0)" fill="#ff0000"><circle cx="4" cy="5" r="3" transform="translate(2 3)"/></g></g>');
+  assert.deepEqual(reference.match(/<DOMShape[\s\S]*?<\/DOMShape>/g), expanded.match(/<DOMShape[\s\S]*?<\/DOMShape>/g));
+  assert.match(reference, /<DOMLayer name="necklaces"/);
+  assert.throws(() => contents('<defs><use id="loop" href="#loop"/></defs><g id="outer"><use href="#loop"/></g>'), /循环引用/);
+});
+
+test('drawing failure classification prioritizes exhausted balance over retryable HTTP errors', () => {
+  assert.equal(drawingFailure('HTTP 429 insufficient_quota'), 'quota');
+  assert.equal(drawingFailure('usageLimitExceeded'), 'quota');
+  assert.equal(drawingFailure('HTTP 402'), 'quota');
+  assert.equal(drawingFailure('HTTP 429 rateLimitExceeded'), 'temporary');
+  assert.equal(drawingFailure('responseStreamDisconnected'), 'temporary');
+  assert.equal(drawingFailure('HTTP 401 unauthorized'), 'credentials');
+});
 
 test('update check compares formal release versions and handles unpublished repositories', async () => {
   const release = tag => async url => {
@@ -123,6 +149,35 @@ test('projects stage the corresponding Skill and preserve earlier versions', asy
   assert.match(await fs.readFile((await projects.stage(scene)).skillPath, 'utf8'), /name: layered-svg-scene/);
 });
 
+test('character projects stage the V3 drawing workflow and preserve the approved artwork', async t => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'inkframe-character-'));
+  t.after(() => fs.rm(folder, { recursive: true, force: true }));
+  const projects = new Projects(folder, resources);
+  const character = await projects.create('character', '人物');
+  const imported = await projects.importReference(character, path.join(resources, 'demo', 'orange-reference.png'));
+  assert.equal(imported.versions.length, 0);
+
+  const stage = await projects.stage(imported);
+  assert.equal(stage.name, 'layered-svg-character');
+  assert.match(await fs.readFile(stage.skillPath, 'utf8'), /name: layered-svg-character/);
+  const skill = path.dirname(stage.skillPath);
+  await fs.access(path.join(skill, 'references', 'v3-quality.md'));
+  await fs.access(path.join(skill, 'scripts', 'arm-poses.py'));
+  const artwork = path.join(skill, 'assets', 'character-v3.svg');
+  const approved = await fs.readFile(artwork);
+  assert.equal(createHash('sha256').update(approved).digest('hex'),
+    'f5bf6f076eb9d5ced3bdb305abf47822910b0a8aae33dba620e11d7c89689247');
+
+  const saved = await projects.snapshot(imported, artwork, { label: 'V3' });
+  const version = saved.versions[0].id;
+  assert.equal((await projects.view(saved, version)).layers.length, 24);
+  const revision = await projects.stage(saved, version);
+  assert.deepEqual(await fs.readFile(path.join(revision.cwd, 'base.svg')), approved);
+  const exported = path.join(folder, 'character.svg');
+  await projects.export(saved, version, exported);
+  assert.deepEqual(await fs.readFile(exported), approved);
+});
+
 test('model picker reads paginated models and preserves their API identifiers', async () => {
   const calls = [];
   const catalog = await Codex.prototype.models.call({
@@ -150,7 +205,7 @@ test('drawing sessions resume saved drafts and isolate historical branches', asy
     if (method === 'thread/fork') return { thread: { id: 'fork', turns: [{ id: head }] } };
     if (method === 'thread/start') return { thread: { id: 'fresh' } };
   } };
-  const open = (version, branch, fresh = false) => openDrawingThread(server, project, version, 'local', branch, fresh, {}, new Set());
+  const open = (version, branch) => openDrawingThread(server, project, version, 'local', branch, {}, new Set());
   assert.equal((await open({ id: 'v2' }, false)).id, 'main');
   assert.equal((await open(base, true)).id, 'fork');
   assert.equal(calls[0][0], 'thread/resume');
@@ -160,7 +215,6 @@ test('drawing sessions resume saved drafts and isolate historical branches', asy
   assert.deepEqual(calls.slice(-3).map(([method]) => method), ['thread/fork', 'thread/archive', 'thread/start']);
   project.drawingThreads.push({ id: 'fork', base: 'v1', branch: true, provider: 'local' });
   assert.equal((await open(base, true)).id, 'fork');
-  assert.equal((await open(base, true, true)).id, 'fresh');
   server.request = async () => { throw new Error('thread missing'); };
   await assert.rejects(open(base, true), { code: 'DRAWING_RESUME_FAILED' });
 });

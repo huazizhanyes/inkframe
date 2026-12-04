@@ -1,0 +1,87 @@
+name: Package macOS release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag with a draft GitHub Release
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      TARGET_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install and test
+        run: |
+          test "v$(node -p 'require("./package.json").version')" = "$RELEASE_TAG"
+          test "$(node -p process.arch)" = "$TARGET_ARCH"
+          npm ci
+          npm test
+      - name: Build disk image
+        run: |
+          npm run package:mac -- "--$TARGET_ARCH" --config.mac.identity=- \
+            --config.mac.hardenedRuntime=false \
+            "--config.mac.artifactName=Inkframe-${RELEASE_TAG#v}-macOS-$TARGET_ARCH.dmg"
+      - name: Check bundled application
+        run: |
+          mount_dir=$(mktemp -d)
+          hdiutil attach "dist/Inkframe-${RELEASE_TAG#v}-macOS-$TARGET_ARCH.dmg" -mountpoint "$mount_dir" -nobrowse
+          trap 'hdiutil detach "$mount_dir"' EXIT
+          export INKFRAME_TEST_APP=$(find "$mount_dir" -maxdepth 1 -name '*.app' -print -quit)
+          node <<'JS'
+          const assert = require('node:assert/strict');
+          const fs = require('node:fs/promises');
+          const path = require('node:path');
+          const os = require('node:os');
+          const { _electron } = require('playwright');
+
+          (async () => {
+            const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'inkframe-release-'));
+            const executablePath = path.join(process.env.INKFRAME_TEST_APP, 'Contents', 'MacOS', '闪帧Ai画师');
+            const app = await _electron.launch({ executablePath, args: ['--user-data-dir=' + profile] });
+            try {
+              const page = await app.firstWindow();
+              await page.getByRole('heading', { name: '橘子微笑' }).waitFor();
+              assert.equal(await page.evaluate(() => document.documentElement.dataset.platform), 'darwin');
+              const offset = await page.locator('.brand').evaluate(brand => brand.getBoundingClientRect().left);
+              assert.ok(offset >= 96);
+              const target = path.join(profile, 'release.svg');
+              await app.evaluate(({ dialog }, filePath) => {
+                dialog.showSaveDialog = async () => ({ canceled: false, filePath });
+              }, target);
+              await page.getByRole('button', { name: '导出 SVG', exact: true }).click();
+              await page.getByText('SVG 已导出').waitFor();
+              assert.match(await fs.readFile(target, 'utf8'), /<svg/);
+            } finally {
+              await app.close();
+            }
+          })().catch(error => { console.error(error); process.exitCode = 1; });
+          JS
+      - name: Upload to draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
+          gh release upload "$RELEASE_TAG" "dist/Inkframe-${RELEASE_TAG#v}-macOS-$TARGET_ARCH.dmg"

@@ -1,0 +1,450 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+
+const root = path.join(__dirname, '..');
+const demoSvg = path.join(root, 'resources', 'demo', 'orange.svg');
+const demoReference = path.join(root, 'resources', 'demo', 'orange-reference.png');
+
+if (process.versions.electron) {
+  const { EventEmitter } = require('node:events');
+  const codex = require('../desktop/codex.cjs');
+  const { Projects } = require('../desktop/projects.cjs');
+  const snapshot = Projects.prototype.snapshot;
+  const mock = globalThis.inkframeDrawingMock = { next: 0, turns: {}, calls: [] };
+
+  codex.locateCli = async () => ({ file: 'mock-codex', version: 'test' });
+  codex.Codex = class extends EventEmitter {
+    ready = Promise.resolve();
+    stop() {}
+    async models() { return [{ id: 'gpt-6.2-sol', name: '6.2 Sol', image: true }]; }
+    async request(method, params) {
+      mock.calls.push([method, params.threadId]);
+      switch (method) {
+        case 'account/read': return { account: { type: 'chatgpt' } };
+        case 'config/read': return { config: { model: 'gpt-6.2-sol' } };
+        case 'thread/start':
+          if (!mock.parallel) await new Promise(resolve => { mock.connect = resolve; });
+          return { thread: { id: 'test-thread-' + ++mock.next } };
+        case 'thread/fork':
+          return { thread: { id: 'test-fork-' + ++mock.next, turns: [{ id: params.lastTurnId }] } };
+        case 'thread/read': {
+          const turns = Object.values(mock.turns).filter(turn => turn.thread === params.threadId);
+          return { thread: { status: { type: turns.some(turn => turn.status === 'inProgress') ? 'active' : 'idle' }, turns } };
+        }
+        case 'thread/name/set':
+        case 'thread/resume': return {};
+        case 'turn/start': {
+          const turnId = 'test-turn-' + ++mock.next;
+          const turn = mock.turns[turnId] = {
+            id: turnId, thread: params.threadId, status: 'inProgress', cwd: params.cwd,
+            items: [{ type: 'userMessage', content: params.input }],
+          };
+          mock.notifyError = (info, willRetry) => this.emit('notification', 'error', {
+            threadId: params.threadId, turnId, error: { codexErrorInfo: info }, willRetry,
+          });
+          mock.dropResponse = null;
+          const finish = async (status, invalid = false, info, silently = false) => {
+            if (status === 'completed' || info) {
+              const output = path.join(params.cwd, 'result.svg');
+              if (invalid) await fs.writeFile(output, '<svg/>');
+              else await fs.copyFile(demoSvg, output);
+            }
+            turn.status = status;
+            turn.error = info && { codexErrorInfo: info };
+            if (!silently) this.emit('notification', 'turn/completed', { threadId: params.threadId, turn });
+          };
+          mock.finish = finish;
+          mock.finishById ??= {};
+          mock.finishById[turnId] = finish;
+          if (mock.loseNextResponse) {
+            mock.loseNextResponse = false;
+            await new Promise((_, reject) => {
+              mock.dropResponse = () => reject(new Error('Codex 请求超时 (turn/start)'));
+            });
+          }
+          return { turn: { id: turnId, status: 'inProgress' } };
+        }
+        case 'turn/interrupt': await mock.finishById[params.turnId]('interrupted'); return {};
+        default: throw new Error('Unexpected request: ' + method);
+      }
+    }
+  };
+  Projects.prototype.snapshot = async function (project, source, details, layer, startedAt) {
+    if (startedAt !== undefined && !mock.parallel) await new Promise(resolve => { mock.validate = resolve; });
+    return snapshot.call(this, project, source, details, layer, startedAt);
+  };
+  require('../desktop/main.cjs');
+} else {
+  run().catch(() => { process.exitCode = 1; });
+}
+
+async function run() {
+  const { _electron } = require('playwright');
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'inkframe-layer-editor-'));
+  const errors = [];
+  let electron;
+  let page;
+  const launch = async () => {
+    electron = await _electron.launch({ args: [__filename, '--user-data-dir=' + folder], timeout: 25000 });
+    page = await electron.firstWindow();
+    page.setDefaultTimeout(7500);
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('dialog', () => {});
+  };
+  const button = name => page.getByRole('button', { name, exact: true });
+  const heading = name => page.getByRole('heading', { name, exact: true });
+  const result = () => page.getByAltText('分层 SVG', { exact: true });
+  const order = () => page.locator('.layer-row:has(.layer-grip) .layer-name').allTextContents();
+  const source = async () => decodeURIComponent((await result().getAttribute('src')).split(',')[1]);
+  const pixel = (x, y) => result().evaluate(async (img, [x, y]) => {
+    await img.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    const context = canvas.getContext('2d');
+    context.drawImage(img, 0, 0);
+    return [...context.getImageData(x, y, 1, 1).data];
+  }, [x, y]);
+  const phase = label => page.locator('.drawing-log [aria-current="step"]').filter({ hasText: label }).waitFor();
+  const mock = async (action, args = []) => {
+    for (let attempt = 0; attempt < 60; attempt++) {
+      if (await electron.evaluate(async (_, { action, args }) => {
+        const handler = globalThis.inkframeDrawingMock[action];
+        if (!handler) return false;
+        delete globalThis.inkframeDrawingMock[action];
+        await handler(...args);
+        return true;
+      }, { action, args })) return;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error('Mock did not reach ' + action);
+  };
+
+  try {
+    await launch();
+    await heading('橘子微笑').waitFor();
+    await button('重命名 橘子微笑').click();
+    const name = page.getByRole('textbox', { name: '项目名称' });
+    await name.fill('放弃改名');
+    await name.press('Escape');
+    await heading('橘子微笑').waitFor();
+    await button('重命名 橘子微笑').click();
+    await name.fill('  橘子校验项目  ');
+    await name.press('Enter');
+    await heading('橘子校验项目').waitFor();
+    await page.getByText('8 个对象图层').waitFor();
+
+    await button('对照').click();
+    const reference = page.getByAltText('参考图', { exact: true });
+    const referenceSrc = await reference.getAttribute('src');
+    const original = await source();
+    const originalPixel = await pixel(245, 334);
+    await button('橘子轮廓').click();
+    assert.match(await source(), /<g id="fruit"[^>]+filter="url\(#inkframe-selection\)"/);
+    assert.notDeepEqual(await pixel(245, 334), originalPixel);
+    assert.equal(await reference.getAttribute('src'), referenceSrc);
+    await button('展开 橘子轮廓').click();
+    await button('展开 分组 1').click();
+    const before = await pixel(381, 342);
+    await button('圆形 6').click();
+    assert.match(await source(), /<circle cx="381"[^>]+filter="url\(#inkframe-selection\)"/);
+    assert.notDeepEqual(await pixel(381, 342), before);
+
+    const grip = button('拖动 果梗与叶子');
+    const target = page.locator('.layer-row').filter({ has: button('右眼') });
+    const bounds = await target.boundingBox();
+    const adjacent = page.locator('.layer-row').filter({ has: button('左眼') });
+    const adjacentBounds = await adjacent.boundingBox();
+    const noOp = page.waitForFunction(() => document.querySelectorAll('.drop-below').length === 0);
+    await grip.dragTo(adjacent, { targetPosition: { x: 65, y: adjacentBounds.height - 4 } });
+    await noOp;
+    await grip.waitFor();
+    const draft = page.getByText('图层更改未保存');
+    assert.equal(await draft.count(), 0);
+    await grip.dragTo(target, { targetPosition: { x: 65, y: Math.min(5, bounds.height / 4) } });
+    await draft.waitFor();
+    assert.ok((await order()).indexOf('果梗与叶子') < (await order()).indexOf('右眼'));
+    await button('删除 圆形 6').click();
+    await button('圆形 6').waitFor({ state: 'detached' });
+    assert.doesNotMatch(await source(), /cx="381"/);
+    await button('撤销图层编辑').click();
+    await button('圆形 6').waitFor();
+    await button('删除 腮红').click();
+    await button('腮红').waitFor({ state: 'detached' });
+    assert.ok(await button('导出 SVG').isDisabled());
+    await electron.evaluate(({ BrowserWindow, dialog }) => {
+      globalThis.inkframeUnloadCount = 0;
+      dialog.showMessageBoxSync = () => { globalThis.inkframeUnloadCount++; return 0; };
+      BrowserWindow.getAllWindows()[0].webContents.reload();
+    });
+    for (let attempt = 0; attempt < 30; attempt++) {
+      if (await electron.evaluate(() => globalThis.inkframeUnloadCount)) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal(await electron.evaluate(() => globalThis.inkframeUnloadCount), 1);
+    await draft.waitFor();
+    await button('Codex 设置').click();
+    await button('存储').click();
+    assert.ok(await button('选择文件夹').isDisabled());
+    await button('关闭').click();
+    await button('放弃图层更改').click();
+    await draft.waitFor({ state: 'detached' });
+    assert.equal(await source(), original);
+
+    await button('拖动 果梗与叶子').press('ArrowUp');
+    await draft.waitFor();
+    await button('删除 腮红').click();
+    await button('腮红').waitFor({ state: 'detached' });
+    const pending = await source();
+    await button('保存').click();
+    await page.getByText('v2 · 图层编辑').waitFor();
+    await page.getByText('7 个对象图层').waitFor();
+    assert.equal(await source(), pending);
+    await page.getByRole('button', { name: /v1 · 内置示例/ }).click();
+    await page.getByText('8 个对象图层').waitFor();
+    assert.equal(await source(), original);
+    await page.getByRole('button', { name: /v2 · 图层编辑/ }).click();
+    await page.getByText('7 个对象图层').waitFor();
+
+    const output = path.join(folder, 'edited.svg');
+    await electron.evaluate(({ dialog }, filePath) => {
+      dialog.showSaveDialog = async () => ({ canceled: false, filePath });
+    }, output);
+    await button('橘子轮廓').click();
+    await button('导出 SVG').click();
+    await page.getByText('SVG 已导出').waitFor();
+    assert.equal(await fs.readFile(output, 'utf8'), pending);
+    await electron.close();
+    await launch();
+    await heading('橘子校验项目').waitFor();
+    await page.getByText('7 个对象图层').waitFor();
+    assert.equal(await source(), pending);
+    console.log('Verified rename, visual highlighting, drag, keyboard reorder, delete, undo, discard, version history, reopen and SVG export.');
+
+    await button('新建项目').click();
+    await button('道具').click();
+    await page.getByRole('textbox', { name: '项目名称' }).fill('绘制进度校验');
+    await button('创建项目').click();
+    await heading('绘制进度校验').waitFor();
+    await electron.evaluate(({ dialog }, file) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] });
+    }, demoReference);
+    await button('导入').click();
+    await button('开始绘制').click();
+    await phase('连接绘制会话');
+    await page.getByAltText('绘制参考图').evaluate(img => img.decode());
+    await mock('connect');
+    await phase('绘制 SVG');
+    await button('停止生成').click();
+    await page.locator('.first-draft').getByText('任务已停止').waitFor();
+    await page.getByRole('region', { name: '绘制进度' }).waitFor({ state: 'detached' });
+
+    await button('开始绘制').click();
+    await phase('绘制 SVG');
+    await mock('finish', ['completed', true]);
+    await phase('校验并保存');
+    assert.ok(await button('停止生成').isDisabled());
+    await mock('validate');
+    await page.locator('.draft-error').waitFor();
+    await page.getByText('暂无版本').waitFor();
+
+    await electron.evaluate(({ BrowserWindow }) => {
+      BrowserWindow.getAllWindows()[0].setContentSize(1000, 690);
+    });
+    await button('开始绘制').click();
+    await phase('绘制 SVG');
+    const sidebarFit = await page.locator('.drawing-log').evaluate(node => {
+      const region = node.closest('.inspector').getBoundingClientRect();
+      const bounds = node.getBoundingClientRect();
+      return bounds.left >= region.left && bounds.right <= region.right && bounds.bottom <= region.bottom;
+    });
+    assert.ok(sidebarFit);
+    await mock('finish', ['completed']);
+    await phase('校验并保存');
+    await mock('validate');
+    await page.getByText('v1 · 初稿').waitFor();
+    await page.getByText('8 个对象图层').waitFor();
+    await button('展开 橘子轮廓').click();
+    await button('展开 分组 1').click();
+    await button('圆形 6').click();
+    await page.getByRole('textbox', { name: '绘制指令' }).fill('验证子路径选中时仍可进行绘制');
+    await button('发送修改').click();
+    await phase('绘制 SVG');
+    await mock('finish', ['completed']);
+    await phase('校验并保存');
+    await mock('validate');
+    await page.getByText('v2 · 修改版').waitFor();
+    console.log('Verified drawing progress at normal and narrow widths, cancellation, invalid-file handling, saving, and redraw with a child path selected.');
+
+    await electron.evaluate(() => { globalThis.inkframeDrawingMock.parallel = true; });
+    const state = () => electron.evaluate(() => {
+      const { turns, calls } = globalThis.inkframeDrawingMock;
+      return { turns: Object.values(turns).map(({ id, thread, status, cwd }) => ({ id, thread, status, cwd })), calls };
+    });
+    const createProject = async name => {
+      await button('新建项目').click();
+      await button('道具').click();
+      await page.getByRole('textbox', { name: '项目名称' }).fill(name);
+      await button('创建项目').click();
+      await heading(name).waitFor();
+      const id = await page.evaluate(async name => (await window.workbench.projects()).find(item => item.name === name).id, name);
+      await page.evaluate(({ id, file }) => window.workbench.reference({ id, file }), { id, file: demoReference });
+      return id;
+    };
+    const projectState = id => page.evaluate(async id => (await window.workbench.projects()).find(item => item.id === id), id);
+    const batch = [];
+    for (let index = 0; index < 6; index++) {
+      const id = await createProject('并行项目 ' + index);
+      batch.push(id);
+      if (index < 5) await page.evaluate(id => window.workbench.run({ id, prompt: '', model: 'gpt-6.2-sol' }), id);
+    }
+    await page.getByText('绘制 5/5', { exact: true }).waitFor();
+    assert.ok(await button('开始绘制').count() === 0 || await button('开始绘制').isDisabled());
+    await assert.rejects(page.evaluate(id => window.workbench.run({ id, prompt: '', model: 'gpt-6.2-sol' }), batch[5]), /已有 5 个/);
+    const pendingTurns = (await state()).turns.filter(turn => turn.status === 'inProgress');
+    assert.equal(pendingTurns.length, 5);
+    assert.equal(new Set(pendingTurns.map(turn => turn.thread)).size, 5);
+    const finishTurn = (turn, ...args) => electron.evaluate((_, { id, args }) =>
+      globalThis.inkframeDrawingMock.finishById[id](...args), { id: turn.id, args });
+    const turnFor = id => pendingTurns.find(turn => turn.cwd.includes(id));
+    await page.evaluate(id => window.workbench.stop({ id }), batch[1]);
+    await finishTurn(turnFor(batch[4]), 'completed');
+    await page.getByText('绘制 3/5', { exact: true }).waitFor();
+    await heading('并行项目 5').waitFor();
+    assert.equal((await projectState(batch[1])).drawingRetry.reason, 'interrupted');
+    assert.equal((await projectState(batch[4])).versions[0].thread, turnFor(batch[4]).thread);
+
+    await finishTurn(turnFor(batch[2]), 'failed', false, 'usageLimitExceeded');
+    await page.getByText('绘制 2/5', { exact: true }).waitFor();
+    assert.equal((await projectState(batch[2])).drawingRetry.reason, 'quota');
+    const quotaThread = turnFor(batch[2]).thread;
+    await finishTurn(turnFor(batch[3]), 'completed');
+    await finishTurn(turnFor(batch[0]), 'failed', false, 'responseStreamDisconnected');
+    await page.getByText('等待自动重试', { exact: true }).waitFor();
+    const originalTemporary = turnFor(batch[0]).thread;
+    let retried;
+    for (let index = 0; index < 60 && !retried; index++) {
+      retried = (await state()).turns.find(turn => turn.thread === originalTemporary && turn.status === 'inProgress');
+      if (!retried) await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.ok(retried);
+    assert.notEqual(retried.id, turnFor(batch[0]).id);
+    assert.equal(await fs.readFile(path.join(retried.cwd, 'candidate.svg'), 'utf8'), await fs.readFile(demoSvg, 'utf8'));
+    await electron.evaluate(() => globalThis.inkframeDrawingMock.notifyError('responseStreamDisconnected', true));
+    await page.getByText('正在重新连接', { exact: true }).waitFor();
+    assert.equal((await state()).turns.filter(turn => turn.thread === originalTemporary).length, 2);
+    await finishTurn(retried, 'completed');
+    await page.locator('.project-drawing-count').waitFor({ state: 'detached' });
+    assert.equal((await state()).turns.filter(turn => turn.thread === quotaThread).length, 1);
+    assert.equal((await projectState(batch[2])).versions.length, 0);
+
+    await electron.close();
+    await launch();
+    await electron.evaluate(() => { globalThis.inkframeDrawingMock.parallel = true; });
+    await page.getByRole('button', { name: /^并行项目 2/ }).click();
+    await heading('并行项目 2').waitFor();
+    await button('继续').click();
+    await phase('绘制 SVG');
+    let current = (await state()).turns.at(-1);
+    assert.equal(current.thread, quotaThread);
+    assert.ok((await state()).calls.some(([method, thread]) => method === 'thread/resume' && thread === quotaThread));
+    assert.ok(!(await state()).calls.some(([method]) => method === 'thread/start'));
+    await finishTurn(current, 'completed');
+    await page.getByText('v1 · 初稿').waitFor();
+    assert.equal((await projectState(batch[2])).drawingRetry, undefined);
+
+    await electron.evaluate(() => { globalThis.inkframeDrawingMock.loseNextResponse = true; });
+    await page.getByRole('textbox', { name: '绘制指令' }).fill('模拟 Codex 已收单但响应丢失');
+    await button('发送修改').click();
+    await phase('绘制 SVG');
+    for (let index = 0; index < 50 && (await state()).turns.length < 2; index++) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    current = (await state()).turns.at(-1);
+    await finishTurn(current, 'completed', false, null, true);
+    await mock('dropResponse');
+    await page.getByText('v2 · 修改版').waitFor();
+    assert.equal((await state()).turns.length, 2);
+    assert.equal((await projectState(batch[2])).versions[0].turn, current.id);
+
+    await page.getByRole('button', { name: /^v1 · 初稿/ }).click();
+    await button('从 v1 继续').click();
+    await page.getByRole('textbox', { name: '绘制指令' }).fill('从旧版分支');
+    await button('发送修改').click();
+    await phase('绘制 SVG');
+    current = (await state()).turns.at(-1);
+    assert.match(current.thread, /^test-fork-/);
+    await finishTurn(current, 'completed');
+    await page.getByText('v3 · 修改版').waitFor();
+    const savedBranch = await page.waitForFunction(async id => {
+      const project = (await window.workbench.projects()).find(item => item.id === id);
+      return project?.versions[0]?.number === 3 && project;
+    }, batch[2]);
+    const branch = await savedBranch.jsonValue();
+    assert.equal(branch.versions.length, 3);
+    assert.equal(branch.versions[0].parent, branch.versions[2].id);
+    assert.equal(branch.versions[1].thread, quotaThread);
+
+    const exhausted = await createProject('重试次数校验');
+    const startDraw = id => page.evaluate(id => window.workbench.run({ id, prompt: '', model: 'gpt-6.2-sol' }), id);
+    await startDraw(exhausted);
+    const retryThread = (await state()).turns.at(-1).thread;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await finishTurn((await state()).turns.at(-1), 'failed', false, 'serverOverloaded');
+      if (attempt < 2) {
+        await page.locator('.first-draft .working').getByText('等待自动重试', { exact: true }).waitFor();
+        await phase('绘制 SVG');
+      }
+    }
+    await page.locator('.draft-error').waitFor();
+    assert.equal((await state()).turns.filter(turn => turn.thread === retryThread).length, 3);
+    assert.equal((await projectState(exhausted)).drawingRetry.reason, 'temporary');
+    await startDraw(exhausted);
+    await finishTurn((await state()).turns.at(-1), 'failed', false, 'responseStreamDisconnected');
+    await page.locator('.first-draft .working').getByText('等待自动重试', { exact: true }).waitFor();
+    await button('停止生成').click();
+    await page.locator('.first-draft').getByText('任务已停止', { exact: true }).waitFor();
+    assert.equal((await state()).turns.filter(turn => turn.thread === retryThread).length, 4);
+
+    const layout = await page.evaluate(() => {
+      document.documentElement.dataset.platform = 'darwin';
+      const brand = document.querySelector('.brand').getBoundingClientRect();
+      const actions = document.querySelector('.title-actions').getBoundingClientRect();
+      return { left: brand.left, brandEnd: brand.right, actionsStart: actions.left };
+    });
+    assert.ok(layout.left >= 96 && layout.brandEnd < layout.actionsStart);
+    console.log('Verified five project slots, concurrent create and navigation, isolated stop and completion, same-turn reconnect, bounded retry, restart and quota continuation, ambiguous request recovery, historical branches, and macOS CSS spacing.');
+
+    await electron.close();
+    electron = undefined;
+    const { Projects } = require('../desktop/projects.cjs');
+    const resources = path.join(root, 'resources');
+    const store = new Projects(path.join(folder, 'projects'), resources);
+    const character = await store.create('character', '人物 V3 校验');
+    await store.importReference(character, demoReference);
+    await store.snapshot(character, path.join(resources, 'skills', 'layered-svg-character', 'assets', 'character-v3.svg'),
+      { label: 'V3' });
+    await launch();
+    await heading('人物 V3 校验').waitFor();
+    await page.getByText('24 个对象图层').waitFor();
+    await button('对照').click();
+    const sleeve = await pixel(405, 510);
+    const hand = await pixel(392, 710);
+    await button('画面右 · 上臂袖管').click();
+    assert.notDeepEqual(await pixel(405, 510), sleeve);
+    assert.deepEqual(await pixel(392, 710), hand);
+    assert.deepEqual(errors, []);
+    console.log('Verified the V3 right upper sleeve highlights independently of the right hand.');
+  } catch (error) {
+    console.error(error);
+    throw error;
+  } finally {
+    if (electron) {
+      await electron.evaluate(({ dialog }) => { dialog.showMessageBoxSync = () => 1; }).catch(() => {});
+      await electron.close();
+    }
+    await fs.rm(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+}

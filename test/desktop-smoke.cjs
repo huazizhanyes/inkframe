@@ -3,7 +3,6 @@ const { strict: assert } = require('node:assert');
 const { mkdtemp, rm, readFile, readdir } = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
-const { unzipSync, strFromU8 } = require('fflate');
 const { readSvg, checkSkinBase } = require('../desktop/svg.cjs');
 
 async function check() {
@@ -139,30 +138,21 @@ async function check() {
     assert.deepEqual(readSvg(await readFile(exportPath, 'utf8')).layers.map(layer => layer.id), ['mouth']);
     await page.getByRole('button', { name: '退出独显' }).click();
     await page.getByRole('button', { name: '清除选中' }).click();
-    const format = page.getByRole('combobox', { name: '静态导出格式' });
-    const exportArt = page.getByRole('button', { name: '导出', exact: true });
-    assert.equal(await format.inputValue(), 'svg');
-    const fullSvg = path.join(profile, 'full.svg');
+    assert.equal(await page.getByRole('combobox', { name: '静态导出格式' }).count(), 0);
+    assert.equal(await page.locator('option[value="fla"]').count(), 0);
+    await assert.rejects(page.evaluate(() => window.workbench.export({ format: 'fla' })), /导出格式无效/);
+    const fullSvg = path.join(profile, 'full');
     await electron.evaluate(({ dialog }, target) => {
-      dialog.showSaveDialog = async () => ({ canceled: false, filePath: target });
-    }, fullSvg);
-    await exportArt.click();
-    await page.getByText('SVG 已导出').waitFor();
-    assert.equal(readSvg(await readFile(fullSvg, 'utf8')).layers.length, 8);
-    const fla = path.join(profile, 'full');
-    await electron.evaluate(({ dialog }, target) => {
-      dialog.showSaveDialog = async (_window, options) => {
-        if (options.filters[0].extensions[0] !== 'fla') throw new Error('Incorrect FLA file filter');
+      dialog.showSaveDialog = async (_window, { defaultPath, filters }) => {
+        if (!defaultPath.endsWith('.svg') || filters.length !== 1 || filters[0].extensions.join() !== 'svg') {
+          throw new Error('Incorrect SVG file filter or extension');
+        }
         return { canceled: false, filePath: target };
       };
-    }, fla);
-    await format.selectOption('fla');
-    await exportArt.click();
-    await page.getByText('FLA 已导出').waitFor();
-    const archive = unzipSync(await readFile(fla + '.fla'));
-    const timeline = strFromU8(archive['DOMDocument.xml']);
-    assert.equal(timeline.match(/<DOMLayer name=/g).length, 8);
-    assert.match(timeline, /name="嘴型".*?<DOMFrame index="0" duration="1".*?<DOMShape/);
+    }, fullSvg);
+    await page.getByRole('button', { name: '导出 SVG', exact: true }).click();
+    await page.getByText('SVG 已导出').waitFor();
+    assert.equal(readSvg(await readFile(fullSvg + '.svg', 'utf8')).layers.length, 8);
     await electron.evaluate(({ dialog }, target) => {
       dialog.showSaveDialog = async () => ({ canceled: false, filePath: target });
     }, exportPath);
@@ -295,7 +285,7 @@ async function check() {
       await timer.waitFor();
       const initialTime = await timer.innerText();
       await page.waitForFunction(time => document.querySelector('[role="timer"]')?.textContent !== time, initialTime);
-      assert.deepEqual(await activity.allTextContents(), ['修改中']);
+      await activity.getByRole('region', { name: '绘制进度' }).waitFor();
       await page.getByRole('button', { name: /v2 · 修改版/ }).waitFor({ timeout: 120000 }).catch(async error => {
         console.error('Live task:', await page.locator('.toast').allTextContents(), await page.locator('.run-log').allTextContents());
         throw error;

@@ -46,7 +46,7 @@ async function check() {
           + '<g id="mouth"><path d="M224 281q31 18 62-4q-31 22-62 4Z" fill="#64352c" stroke="#64352c" stroke-width="4"/></g>'
           + eyes + '</svg>';
         const draft = await motions.commit(request.id, prepared, artwork, { model });
-        event.sender.send('workbench:event', { kind: 'motion-finished', status: 'completed', draft });
+        event.sender.send('workbench:event', { kind: 'motion-finished', id: request.id, status: 'completed', draft });
       });
     }, { root: path.join(__dirname, '..'), profile });
     await page.reload();

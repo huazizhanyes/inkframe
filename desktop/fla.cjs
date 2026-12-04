@@ -136,6 +136,20 @@ function svgLayers(root, viewBox, addMaskedSymbol) {
   const [x, y] = viewBox;
   const definitions = new Map(Array.from(root.getElementsByTagName('*'))
     .map(node => [node.getAttribute('id'), node]).filter(([id]) => id));
+  const activeReferences = new Set();
+  let referenceCount = 0;
+
+  function drawUse(node, mapping, render) {
+    const href = node.getAttribute('href') ?? node.getAttribute('xlink:href');
+    const target = href?.startsWith('#') && definitions.get(href.slice(1));
+    if (!target) throw new Error('找不到 <use> 引用的本地图形。');
+    if (activeReferences.has(target)) throw new Error('<use> 包含循环引用。');
+    if (activeReferences.size >= 32 || ++referenceCount > 4096) throw new Error('<use> 引用数量超出 FLA 导出范围。');
+    const positioned = transforms('').matrix(mapping).translate(number(node, 'x'), number(node, 'y')).toArray();
+    activeReferences.add(target);
+    try { return render(target, positioned); }
+    finally { activeReferences.delete(target); }
+  }
 
   function attributes(node, inherited) {
     const next = { ...inherited };
@@ -169,6 +183,7 @@ function svgLayers(root, viewBox, addMaskedSymbol) {
       return addMaskedSymbol(name, mask, content);
     }
     if (node.localName === 'g') return children(node).map(child => draw(child, props, mapping, opacity)).join('');
+    if (node.localName === 'use') return drawUse(node, mapping, (target, positioned) => draw(target, props, positioned, opacity));
     if (props.visibility !== 'visible') return '';
     if (props['stroke-dasharray'] !== 'none' || props['paint-order'] !== 'normal') throw new Error('暂不支持虚线或自定义绘制顺序。');
     const data = pathData(node);
@@ -222,6 +237,7 @@ function svgLayers(root, viewBox, addMaskedSymbol) {
     const mapping = transforms('').matrix(parentMatrix)
       .matrix(transforms(node.getAttribute('transform') ?? '').toArray()).toArray();
     if (node.localName === 'g') return children(node).map(child => drawMask(child, mapping)).join('');
+    if (node.localName === 'use') return drawUse(node, mapping, drawMask);
     if (node.localName === 'line' || node.getAttribute('visibility') === 'hidden') return '';
     const data = pathData(node);
     return data ? filledMask(normalizedPath(data), mapping) : '';

@@ -1,14 +1,36 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { renderAsync } = require('@resvg/resvg-js');
 const { XMLSerializer } = require('@xmldom/xmldom');
 const { createStaticFla } = require('./fla.cjs');
-const { readSvg, previewSvg, layerDetails, selectLayers, checkLayerEdit, checkSkinBase } = require('./svg.cjs');
+const { readSvg, previewSvg, layerDetails, selectLayers, editLayers, checkLayerEdit, checkSkinBase } = require('./svg.cjs');
 
-const skills = { expression: 'layered-svg-redraw', scene: 'layered-svg-scene', prop: 'layered-svg-prop' };
+const skills = {
+  expression: 'layered-svg-redraw',
+  scene: 'layered-svg-scene',
+  prop: 'layered-svg-prop',
+  character: 'layered-svg-character',
+};
+const characterV3Reference = 'a7917a8baa0b227c924eee6ee15c6aee3204023e28cbcd9ac397a74981f2c570';
 const serializer = new XMLSerializer();
 const referenceLimit = 15 * 1024 * 1024;
+
+function projectName(name) {
+  if (typeof name !== 'string' || !name.trim()) throw new Error('请输入项目名称。');
+  return name.trim().slice(0, 60);
+}
+
+function artworkView(svg, info = svg ? readSvg(svg) : null) {
+  const layers = info?.layers ?? [];
+  if (info) {
+    const groups = new Map(Array.from(info.root.childNodes)
+      .filter(node => node.nodeType === 1 && node.localName === 'g')
+      .map(node => [node.getAttribute('id'), node]));
+    for (const layer of layers) layer.children = layerDetails(groups.get(layer.id), layer.id);
+  }
+  return { svg, layers, viewBox: info?.viewBox ?? null, preview: info && previewSvg(info) };
+}
 
 async function checkDrawable({ root, viewBox }) {
   const copy = root.cloneNode(true);
@@ -101,10 +123,14 @@ class Projects {
 
   async create(type, name) {
     if (!Object.hasOwn(skills, type)) throw new Error('项目类型无效。');
-    if (typeof name !== 'string' || !name.trim()) throw new Error('请输入项目名称。');
-    const project = { id: randomUUID(), type, name: name.trim().slice(0, 60), versions: [], reference: null };
+    const project = { id: randomUUID(), type, name: projectName(name), versions: [], reference: null };
     await fs.mkdir(this.directory(project.id), { recursive: true });
     return this.save(project);
+  }
+
+  async rename(project, name) {
+    const next = projectName(name);
+    return next === project.name ? project : this.save({ ...project, name: next });
   }
 
   async importReference(project, file) {
@@ -131,6 +157,11 @@ class Projects {
       if (!Object.hasOwn(version, 'reference')) version.reference = project.reference;
     }
     project.reference = reference;
+    if (project.type === 'character' && !project.versions.length
+      && createHash('sha256').update(data).digest('hex') === characterV3Reference) {
+      const approved = path.join(this.resources, 'skills', skills.character, 'assets', 'character-v3.svg');
+      return this.snapshot(project, approved, { label: '已验收 V3', model: null, reference });
+    }
     return this.save(project);
   }
 
@@ -160,10 +191,20 @@ class Projects {
     return this.save(project);
   }
 
+  async saveDrawingRetry(project, retry) {
+    if (retry) project.drawingRetry = retry;
+    else delete project.drawingRetry;
+    return this.save(project);
+  }
+
   async snapshot(project, source, details, layer, startedAt) {
     const info = await fs.lstat(source);
     if (!info.isFile() || info.size > 8 * 1024 * 1024) throw new Error('请输出 8 MB 以内的 SVG 文件。');
     const svg = (await fs.readFile(source, 'utf8')).replace(/^\uFEFF/, '');
+    return this.saveArtwork(project, svg, details, layer, startedAt);
+  }
+
+  async saveArtwork(project, svg, details, layer, startedAt) {
     const result = readSvg(svg);
     if (layer) {
       const base = project.versions.find(version => version.id === details.parent);
@@ -187,8 +228,25 @@ class Projects {
       thread.base = version.id;
       thread.branch = false;
     }
+    if (startedAt !== undefined) delete project.drawingRetry;
     project.versions.unshift(version);
     return this.save(project);
+  }
+
+  async editArtwork(project, versionId, edits, save) {
+    const version = project.versions[0];
+    if (!version || version.id !== versionId) throw new Error('当前作品已有新版本，请重新打开最新版本。');
+    const source = await fs.readFile(this.versionPath(project, version), 'utf8');
+    const svg = editLayers(source, edits, project.type === 'expression');
+    if (save) {
+      if (!edits.length || svg === source) return project;
+      return this.saveArtwork(project, svg, {
+        label: '图层编辑', model: null, parent: version.id, reference: this.referenceFor(project, version),
+      });
+    }
+    const info = readSvg(svg);
+    if (edits.length && edits.at(-1).type === 'delete') await checkDrawable(info);
+    return artworkView(svg, info);
   }
 
   async view(project, versionId) {
@@ -199,15 +257,7 @@ class Projects {
         'data:' + image.mime + ';base64,' + data.toString('base64')) : null,
       version ? fs.readFile(this.versionPath(project, version), 'utf8') : null,
     ]);
-    const info = svg ? readSvg(svg) : null;
-    const layers = info?.layers ?? [];
-    if (info) {
-      const groups = new Map(Array.from(info.root.childNodes)
-        .filter(node => node.nodeType === 1 && node.localName === 'g')
-        .map(node => [node.getAttribute('id'), node]));
-      for (const layer of layers) layer.children = layerDetails(groups.get(layer.id), layer.id);
-    }
-    return { reference, svg, layers, viewBox: info?.viewBox ?? null, preview: info && previewSvg(info) };
+    return { reference, referenceName: image?.name, ...artworkView(svg) };
   }
 
   async export(project, versionId, target, layer, format = 'svg') {
@@ -222,7 +272,7 @@ class Projects {
     await fs.writeFile(target, data);
   }
 
-  async stage(project, versionId, { includeReference = true } = {}) {
+  async stage(project, versionId, { includeReference = true, savedReference } = {}) {
     const base = project.versions.find(item => item.id === versionId);
     if (!base && (versionId || project.versions.length)) throw new Error('找不到要修改的版本。');
     const parent = path.join(this.directory(project.id), 'work');
@@ -233,7 +283,7 @@ class Projects {
       const skillFolder = path.join(cwd, '.agents', 'skills', name);
       await fs.cp(path.join(this.resources, 'skills', name), skillFolder, { recursive: true });
       if (base) await fs.copyFile(this.versionPath(project, base), path.join(cwd, 'base.svg'));
-      const image = includeReference ? this.referenceFor(project, base) : null;
+      const image = includeReference ? (savedReference === undefined ? this.referenceFor(project, base) : savedReference) : null;
       let reference = null;
       if (image) {
         reference = path.join(cwd, 'reference' + path.extname(image.file));

@@ -74,7 +74,7 @@ function RelayForm({ provider, disabled, pending, connect, cancel }) {
 
 export function Settings({
   status, statusError, models, modelError, visible, toggleModel, resetModels, tab, setTab, pending, busy, refreshing,
-  download, installError, installCodex, setup, connect, verify, refresh, close, projectFolder, changeProjectFolder, managing,
+  download, installError, installCodex, setup, connect, verify, refresh, close, projectFolder, changeProjectFolder, managing, layerLocked,
 }) {
   const provider = status.provider ?? {};
   const active = provider.kind ?? 'local';
@@ -119,7 +119,7 @@ export function Settings({
     {tab === 'storage' ? <div className="storage-settings">
       <label className="field">项目存储位置<input readOnly value={projectFolder} spellCheck={false}/></label>
       <p className="muted">参考图、分层 SVG、历史版本和动态稿都保存在这里。</p>
-      <button className="button primary" disabled={!projectFolder || pending || busy || managing} onClick={changeProjectFolder}>
+      <button className="button primary" disabled={!projectFolder || pending || busy || managing || layerLocked} onClick={changeProjectFolder}>
         <FolderOpen size={15}/>{managing ? '正在处理…' : '选择文件夹'}
       </button>
     </div> : tab === 'connection' ? <>
