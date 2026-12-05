@@ -4,13 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag with a draft GitHub Release
+        description: Release version tag (for example v0.1.3)
         required: true
         type: string
       release-id:
-        description: GitHub draft release ID
-        required: true
+        description: Optional GitHub draft release ID
+        required: false
         type: string
+      ad-hoc:
+        description: Build ad-hoc signed DMGs for manual distribution
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -29,10 +33,11 @@ jobs:
     env:
       RELEASE_TAG: ${{ inputs.tag }}
       TARGET_ARCH: ${{ matrix.arch }}
+      AD_HOC: ${{ inputs.ad-hoc }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -44,6 +49,7 @@ jobs:
           npm ci
           npm test
       - name: Build signed disk image
+        if: ${{ !inputs.ad-hoc }}
         env:
           CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
@@ -55,7 +61,16 @@ jobs:
             --config.mac.notarize=false --config.dmg.sign=true \
             "--config.mac.artifactName=Inkframe-${RELEASE_TAG#v}-macOS-$TARGET_ARCH.dmg"
           codesign --verify --verbose=2 "dist/Inkframe-${RELEASE_TAG#v}-macOS-$TARGET_ARCH.dmg"
+      - name: Build ad-hoc signed disk image
+        if: ${{ inputs.ad-hoc }}
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          npm run package:mac -- "--$TARGET_ARCH" --config.mac.identity=- \
+            --config.mac.hardenedRuntime=false \
+            "--config.mac.artifactName=Inkframe-${RELEASE_TAG#v}-macOS-$TARGET_ARCH.dmg"
       - name: Notarize and staple disk image
+        if: ${{ !inputs.ad-hoc }}
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
@@ -77,6 +92,7 @@ jobs:
           fi
           xcrun stapler staple "$dmg"
       - name: Check Gatekeeper assessment
+        if: ${{ !inputs.ad-hoc }}
         run: |
           dmg="dist/Inkframe-${RELEASE_TAG#v}-macOS-$TARGET_ARCH.dmg"
           xcrun stapler validate "$dmg"
@@ -88,7 +104,14 @@ jobs:
           trap 'hdiutil detach "$mount_dir"' EXIT
           export INKFRAME_TEST_APP="$mount_dir/闪帧Ai画师.app"
           codesign --verify --deep --strict --verbose=2 "$INKFRAME_TEST_APP"
-          spctl --assess --type execute --verbose=2 "$INKFRAME_TEST_APP"
+          if [[ "$AD_HOC" != true ]]; then
+            spctl --assess --type execute --verbose=2 "$INKFRAME_TEST_APP"
+          fi
+          export INKFRAME_TEST_CODEX="$INKFRAME_TEST_APP/Contents/Resources/workbench/codex-cli/bin/codex"
+          expected_arch="$TARGET_ARCH"
+          if [[ "$TARGET_ARCH" == x64 ]]; then expected_arch=x86_64; fi
+          test "$(lipo -archs "$INKFRAME_TEST_CODEX")" = "$expected_arch"
+          test "$("$INKFRAME_TEST_CODEX" --version)" = "codex-cli 0.172.0"
           export INKFRAME_TEST_BIN=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$INKFRAME_TEST_APP/Contents/Info.plist")
           node <<'JS'
           const assert = require('node:assert/strict');
@@ -100,11 +123,18 @@ jobs:
           (async () => {
             const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'inkframe-release-'));
             const executablePath = path.join(process.env.INKFRAME_TEST_APP, 'Contents', 'MacOS', process.env.INKFRAME_TEST_BIN);
-            const app = await _electron.launch({ executablePath, args: ['--user-data-dir=' + profile] });
+            const env = { ...process.env, CODEX_HOME: path.join(profile, 'codex-home') };
+            delete env.CODEX_CLI_PATH;
+            const app = await _electron.launch({ executablePath, env, args: ['--user-data-dir=' + profile] });
             try {
               const page = await app.firstWindow();
               await page.getByRole('heading', { name: '橘子微笑' }).waitFor();
               assert.equal(await page.evaluate(() => document.documentElement.dataset.platform), 'darwin');
+              const status = await page.evaluate(() => window.workbench.status());
+              assert.ok(status.cli?.file, 'The bundled Codex CLI was not detected');
+              assert.equal(await fs.realpath(status.cli.file), await fs.realpath(process.env.INKFRAME_TEST_CODEX));
+              assert.equal(status.cli.version, '0.172.0');
+              assert.equal(status.state, 'credentials');
               const offset = await page.locator('.brand').evaluate(brand => brand.getBoundingClientRect().left);
               assert.ok(offset >= 96);
               const target = path.join(profile, 'release.svg');
@@ -119,7 +149,16 @@ jobs:
             }
           })().catch(error => { console.error(error); process.exitCode = 1; });
           JS
+      - name: Save verified disk image
+        uses: actions/upload-artifact@v4
+        with:
+          name: Inkframe-macOS-${{ matrix.arch }}
+          path: dist/Inkframe-*-macOS-${{ matrix.arch }}.dmg
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
       - name: Upload to draft release
+        if: ${{ inputs.release-id != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ inputs.release-id }}

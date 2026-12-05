@@ -40,6 +40,7 @@
   },
   "build": {
     "appId": "org.inkframe.workbench",
+    "beforePack": "./scripts/stage-mac-codex.cjs",
     "directories": {
       "output": "dist"
     },
@@ -51,18 +52,31 @@
     "extraResources": [
       {
         "from": "resources",
-        "to": "workbench"
+        "to": "workbench",
+        "filter": ["**/*", "!codex-cli{,/**/*}"]
       }
     ],
     "win": {
       "target": "nsis",
       "icon": "resources/branding/icon.ico",
       "signExecutable": false,
+      "extraResources": [
+        {
+          "from": "resources/codex-cli",
+          "to": "workbench/codex-cli"
+        }
+      ],
       "artifactName": "闪帧Ai画师-${version}-Windows-${arch}.${ext}"
     },
     "mac": {
       "category": "public.app-category.graphics-design",
       "icon": "resources/branding/icon.icns",
+      "extraResources": [
+        {
+          "from": "dist/codex-macos/${arch}",
+          "to": "workbench/codex-cli"
+        }
+      ],
       "artifactName": "闪帧Ai画师-${version}-macOS-${arch}.${ext}"
     },
     "nsis": {

@@ -99,7 +99,7 @@ node test/desktop-smoke.cjs
 
 ## macOS 本机打包
 
-在 Mac 上安装 Node.js 24 或更新版本和 [Codex CLI](https://developers.openai.com/codex/cli/)。先在终端运行 `codex --version`，确认能看到版本号，再进入本仓库目录打包。
+在 Mac 上安装 Node.js 24 或更新版本，再进入本仓库目录打包。构建会从 npm 下载并校验对应架构的 Codex CLI。
 
 ```sh
 npm ci
@@ -108,7 +108,7 @@ npm run package:mac
 
 DMG 输出到 `dist/`，默认跟随当前 Node.js 的架构。`arm64` 对应 Apple Silicon，`x64` 对应 Intel。需要同时生成两个架构时，运行 `npm run package:mac -- --arm64 --x64`。
 
-本机可用 `npm start` 运行源码，或打开 DMG 后把应用拖进「应用程序」。Mac 版标题栏为系统窗口按钮预留了空间。应用使用本机安装的 Codex CLI，若工作台未检测到，可以在设置中点「选择程序」，路径可通过终端的 `command -v codex` 查看。
+打开 DMG 后，把应用拖进「应用程序」。安装版会自动检测自带的 Codex CLI。使用 `npm start` 运行源码时，先安装 [Codex CLI](https://developers.openai.com/codex/cli/)。也可以通过设置中的「选择程序」指定 CLI，路径可用 `command -v codex` 查看。
 
 没有 Apple Developer ID、本机需要给应用签名时，可以用 `npm run package:mac -- --config.mac.identity=- --config.mac.hardenedRuntime=false` 生成临时签名的测试包。向其他用户正式分发前，请使用 Apple Developer ID 签名并公证。
 
@@ -126,7 +126,7 @@ macOS 正式包由 GitHub Actions 的 `Package macOS release` 工作流生成。
 - `MAC_CSC_KEY_PASSWORD`：导出 `.p12` 时设置的密码。
 - `APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD`、`APPLE_TEAM_ID`：用于 Apple 公证的开发者账号、App 专用密码和开发者团队 ID。
 
-创建对应版本的 Git 标签和 Release 草稿后，用标签和草稿 ID 启动工作流。Apple 芯片和 Intel 安装包分别经过签名、公证和 Gatekeeper 检查，再上传到草稿。
+从对应的构建分支或标签启动工作流，填写版本标签及可选的 Release 草稿 ID。Apple 芯片和 Intel 安装包分别验证签名、启动包内 Codex 并测试 SVG 导出。默认流程还会公证并执行 Gatekeeper 检查。选用 `ad-hoc` 时，工作流生成临时签名的 DMG。通过检查的安装包可从 Actions 下载，填写草稿 ID 时也会上传到对应草稿。
 
 ## 项目结构
 

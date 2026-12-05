@@ -41,8 +41,10 @@ async function locateCli(runtime, configured) {
       .filter(entry => entry.isDirectory()).map(entry => path.join(desktopBin, entry.name, executableName));
     candidates.push(...direct);
   }
-  if (process.platform === 'win32' && process.resourcesPath) {
-    candidates.push(path.join(process.resourcesPath, 'workbench', 'codex-cli', 'bin', executableName));
+  if ((process.platform === 'win32' || process.platform === 'darwin') && process.resourcesPath) {
+    const packaged = path.join(process.resourcesPath, 'workbench', 'codex-cli', 'bin', executableName);
+    if (process.platform === 'darwin') candidates.splice(3, 0, packaged);
+    else candidates.push(packaged);
   }
   for (const file of new Set(candidates.filter(Boolean))) {
     try {
