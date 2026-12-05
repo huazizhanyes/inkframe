@@ -123,7 +123,9 @@ jobs:
           (async () => {
             const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'inkframe-release-'));
             const executablePath = path.join(process.env.INKFRAME_TEST_APP, 'Contents', 'MacOS', process.env.INKFRAME_TEST_BIN);
-            const env = { ...process.env, CODEX_HOME: path.join(profile, 'codex-home') };
+            const codexHome = path.join(profile, 'codex-home');
+            await fs.mkdir(codexHome);
+            const env = { ...process.env, CODEX_HOME: codexHome };
             delete env.CODEX_CLI_PATH;
             const app = await _electron.launch({ executablePath, env, args: ['--user-data-dir=' + profile] });
             try {
@@ -134,7 +136,7 @@ jobs:
               assert.ok(status.cli?.file, 'The bundled Codex CLI was not detected');
               assert.equal(await fs.realpath(status.cli.file), await fs.realpath(process.env.INKFRAME_TEST_CODEX));
               assert.equal(status.cli.version, '0.172.0');
-              assert.equal(status.state, 'credentials');
+              assert.equal(status.state, 'credentials', status.error);
               const offset = await page.locator('.brand').evaluate(brand => brand.getBoundingClientRect().left);
               assert.ok(offset >= 96);
               const target = path.join(profile, 'release.svg');
