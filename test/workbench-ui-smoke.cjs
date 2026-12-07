@@ -260,12 +260,14 @@ async function main() {
     await button('只有参考图 人物').click();
     const png = await fs.readFile(reference, 'base64');
     await electron.evaluate(async ({ clipboard, ClipboardItem }, image) => {
-      globalThis.inkframeTestClipboard = await Promise.all((await clipboard.read()).map(async item => {
+      const readable = await Promise.all((await clipboard.read()).map(async item => {
         const values = await Promise.all(item.types.map(async type => {
           try { return [type, await item.getType(type)]; } catch { return null; }
         }));
-        return new ClipboardItem(Object.fromEntries(values.filter(Boolean)));
+        return values.filter(Boolean);
       }));
+      globalThis.inkframeTestClipboard = readable.filter(values => values.length)
+        .map(values => new ClipboardItem(Object.fromEntries(values)));
       await clipboard.write([new ClipboardItem({ 'image/png': new Blob([Buffer.from(image, 'base64')], { type: 'image/png' }) })]);
     }, png);
     await button('粘贴图片').click();

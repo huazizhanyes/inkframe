@@ -1,5 +1,7 @@
 const { Resvg } = require('@resvg/resvg-js');
 
+const withoutSystemFonts = { font: { loadSystemFonts: false } };
+
 function visible(image) {
   const pixels = image.pixels;
   for (let i = 3; i < pixels.length; i += 4) {
@@ -9,7 +11,8 @@ function visible(image) {
 }
 
 function render({ svg, visibilityOnly, crops }) {
-  const image = new Resvg(svg).render();
+  const hasText = /<(?:[^\s:<>]+:)?(?:text|tspan)(?=[\s/>])/.test(svg);
+  const image = new Resvg(svg, hasText ? undefined : withoutSystemFonts).render();
   if (visibilityOnly) return [{ visible: visible(image) }];
   const png = image.asPng();
   if (!crops) return [{ visible: visible(image), png }];
@@ -19,7 +22,7 @@ function render({ svg, visibilityOnly, crops }) {
     // Render only the raster image into the crop viewport. Out-of-view vector paths
     // never reach resvg at the enlarged crop scale.
     const crop = new Resvg('<svg xmlns="http://www.w3.org/2000/svg" width="' + width + '" height="' + height
-      + '" viewBox="' + box.join(' ') + '" preserveAspectRatio="none">' + source + '</svg>').render();
+      + '" viewBox="' + box.join(' ') + '" preserveAspectRatio="none">' + source + '</svg>', withoutSystemFonts).render();
     return { visible: visible(crop), png: crop.asPng() };
   });
 }
