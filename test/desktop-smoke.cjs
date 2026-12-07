@@ -134,6 +134,7 @@ async function check() {
     const svg = await page.locator('.paper img').getAttribute('src');
     assert.match(decodeURIComponent(svg), /id="paper"[^>]+display="none"/);
     await page.getByRole('button', { name: '导出图层' }).click();
+    await page.getByRole('dialog', { name: '导出图层' }).getByRole('button', { name: '导出', exact: true }).click();
     await page.getByText('SVG 已导出').waitFor();
     assert.deepEqual(readSvg(await readFile(exportPath, 'utf8')).layers.map(layer => layer.id), ['mouth']);
     await page.getByRole('button', { name: '退出独显' }).click();
@@ -151,6 +152,7 @@ async function check() {
       };
     }, fullSvg);
     await page.getByRole('button', { name: '导出 SVG', exact: true }).click();
+    await page.getByRole('dialog', { name: '导出 SVG' }).getByRole('button', { name: '导出', exact: true }).click();
     await page.getByText('SVG 已导出').waitFor();
     assert.equal(readSvg(await readFile(fullSvg + '.svg', 'utf8')).layers.length, 8);
     await electron.evaluate(({ dialog }, target) => {
@@ -158,12 +160,51 @@ async function check() {
     }, exportPath);
     await page.getByRole('button', { name: '隐藏 腮红' }).click();
     await page.getByRole('button', { name: '显示 腮红' }).click();
-    const select = page.getByRole('combobox', { name: 'Codex 模型' });
-    await page.waitForFunction(() => document.querySelectorAll('select option:not(:disabled)').length > 1, { timeout: 35000 });
-    const values = await select.locator('option:not(:disabled):not([value="__models__"])').evaluateAll(options => options.map(option => option.value));
+    const modelTrigger = () => page.getByRole('button', { name: 'Codex 模型与推理' });
+    const modelMenu = () => page.getByRole('menu', { name: '选择 Codex 模型' });
+    const modelOption = id => modelMenu().locator('[data-model=' + JSON.stringify(id) + ']');
+    async function chooseHigh(id) {
+      await modelTrigger().click();
+      await modelOption(id).click({ timeout: 35000 });
+      await page.getByRole('menuitemradio', { name: '高', exact: true }).click();
+    }
+    assert.equal(await modelTrigger().locator('.model-glyph img').evaluate(async image => {
+      await image.decode();
+      return image.naturalWidth;
+    }), 256);
+    await page.locator('.model-trigger[title="6.2 Sol · 高"]').waitFor({ timeout: 35000 });
+    await modelTrigger().click();
+    const values = await modelMenu().locator('[data-model]').evaluateAll(options => options.map(option => option.dataset.model));
     assert.deepEqual(values, ['gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.2-astra']);
-    await select.selectOption(values[1]);
-    assert.equal(await select.inputValue(), values[1]);
+    await modelOption(values[1]).hover();
+    const hoverMenu = page.getByRole('menu', { name: '6 Astra 推理程度' });
+    await hoverMenu.waitFor();
+    assert.equal(await hoverMenu.locator('.model-glyph img').evaluate(async image => {
+      await image.decode();
+      return image.naturalWidth;
+    }), 256);
+    assert.deepEqual(await hoverMenu.getByRole('menuitemradio').allTextContents(), ['低', '中', '高', '极高']);
+    const hoverBounds = await hoverMenu.evaluate(element => {
+      const bounds = element.getBoundingClientRect();
+      return { left: bounds.left, right: bounds.right, top: bounds.top, bottom: bounds.bottom };
+    });
+    assert.ok(hoverBounds.left >= 0 && hoverBounds.right <= await page.evaluate(() => innerWidth));
+    assert.ok(hoverBounds.top >= 54 && hoverBounds.bottom <= await page.evaluate(() => innerHeight));
+    assert.equal(await modelTrigger().getAttribute('title'), '6.2 Sol · 高');
+    await page.mouse.move(5, 140);
+    await hoverMenu.waitFor({ state: 'detached' });
+    await modelTrigger().click();
+    await modelOption(values[1]).press('ArrowRight');
+    assert.deepEqual(await page.getByRole('menuitemradio').allTextContents(), ['低', '中', '高', '极高']);
+    assert.equal(await modelTrigger().getAttribute('title'), '6.2 Sol · 高');
+    await page.keyboard.press('ArrowLeft');
+    assert.equal(await modelOption(values[1]).evaluate(button => document.activeElement === button), true);
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('Escape');
+    assert.equal(await modelTrigger().getAttribute('aria-expanded'), 'false');
+    assert.equal(await modelTrigger().evaluate(button => document.activeElement === button), true);
+    await chooseHigh(values[1]);
+    assert.equal(await modelTrigger().getAttribute('title'), '6 Astra · 高');
     await page.getByRole('button', { name: 'Codex 设置' }).click();
     await page.getByRole('heading', { name: '已检测到 Codex 配置' }).waitFor();
     await page.getByRole('button', { name: '配置中转站' }).click();
@@ -173,11 +214,16 @@ async function check() {
     assert.equal(await page.getByLabel('API 密钥').getAttribute('required'), '');
     await page.getByRole('button', { name: '取消', exact: true }).click();
     await page.getByRole('button', { name: '模型', exact: true }).click();
+    await page.getByRole('button', { name: '关闭', exact: true }).click();
+    await modelTrigger().click();
+    await modelMenu().getByRole('menuitem', { name: '管理显示模型…' }).click();
     await page.getByRole('textbox', { name: '搜索模型' }).fill('6.1-sol');
     const sol = page.getByRole('checkbox', { name: '在工具栏显示 6.1 Sol' });
     await sol.uncheck();
-    assert.equal(await select.locator('option[value="gpt-6.1-sol"]').count(), 0);
-    await sol.check();
+    await page.getByRole('button', { name: '关闭', exact: true }).click();
+    await modelTrigger().click();
+    assert.equal(await modelOption('gpt-6.1-sol').count(), 0);
+    await modelMenu().getByRole('menuitem', { name: '管理显示模型…' }).click();
     await page.getByRole('button', { name: '恢复默认' }).click();
     await page.getByRole('button', { name: '关闭', exact: true }).click();
     console.log('Desktop verified consecutive panning in all views, wheel zoom, layer isolation, export, connection form, and ' + values.length + ' selectable CLI models');
@@ -274,24 +320,22 @@ async function check() {
     const screenshot = process.env.INKFRAME_SCREENSHOT;
     if (screenshot && !process.env.INKFRAME_TEST_MODEL) await page.screenshot({ path: screenshot });
     if (process.env.INKFRAME_TEST_MODEL) {
-      await select.selectOption(process.env.INKFRAME_TEST_MODEL);
+      await chooseHigh(process.env.INKFRAME_TEST_MODEL);
       await page.getByRole('button', { name: '嘴型', exact: true }).click();
       await page.getByRole('textbox', { name: '绘制指令' }).fill('只修改嘴型，把嘴微微画宽一点。只编辑 mouth 图层里第一条 path 的 d，保留其余所有 SVG 内容。');
       await page.getByRole('button', { name: '发送修改' }).click();
-      const activity = page.locator('.run-log');
-      await activity.getByText('修改中', { exact: true }).waitFor();
-      await page.locator('.drawing-particles').waitFor();
-      const timer = page.getByRole('timer', { name: '绘制用时' });
+      const activity = page.getByRole('region', { name: '绘制进度' });
+      await activity.waitFor();
+      const timer = activity.getByRole('timer', { name: '绘制总耗时' });
       await timer.waitFor();
       const initialTime = await timer.innerText();
       await page.waitForFunction(time => document.querySelector('[role="timer"]')?.textContent !== time, initialTime);
-      await activity.getByRole('region', { name: '绘制进度' }).waitFor();
       await page.getByRole('button', { name: /v2 · 修改版/ }).waitFor({ timeout: 120000 }).catch(async error => {
         console.error('Live task:', await page.locator('.toast').allTextContents(), await page.locator('.run-log').allTextContents());
         throw error;
       });
       await page.getByText('8 个对象图层').waitFor();
-      await page.locator('.drawing-particles').waitFor({ state: 'detached' });
+      await activity.waitFor({ state: 'detached' });
       const current = decodeURIComponent((await page.locator('.paper img').getAttribute('src')).split(',')[1]);
       const original = await readFile(path.join(__dirname, '..', 'resources', 'demo', 'orange.svg'), 'utf8');
       const parts = svg => Array.from(readSvg(svg).root.childNodes)
@@ -312,7 +356,7 @@ async function check() {
       console.log('Live Codex SVG revision saved');
     }
     if (process.env.INKFRAME_TEST_INITIAL) {
-      await select.selectOption(process.env.INKFRAME_TEST_INITIAL);
+      await chooseHigh(process.env.INKFRAME_TEST_INITIAL);
       await page.getByRole('button', { name: '新建项目' }).click();
       if (process.env.INKFRAME_TEST_PROP) await page.getByRole('button', { name: '道具', exact: true }).click();
       await page.getByRole('textbox', { name: '项目名称' }).fill('初稿测试');
@@ -330,13 +374,13 @@ async function check() {
       await page.getByRole('img', { name: '参考图' }).waitFor();
       assert.equal(await page.getByRole('textbox', { name: '绘制指令' }).count(), 0);
       await page.getByRole('button', { name: '开始绘制' }).click();
-      await page.locator('.drawing-particles').waitFor();
-      await page.getByRole('timer', { name: '绘制用时' }).waitFor();
+      const activity = page.getByRole('region', { name: '绘制进度' });
+      await activity.getByRole('timer', { name: '绘制总耗时' }).waitFor();
       const version = page.getByRole('button', { name: /v1 · 初稿/ });
       const draftError = page.locator('.draft-error');
       await version.or(draftError).first().waitFor({ timeout: 240000 });
       assert.equal(await draftError.count(), 0, await draftError.textContent({ timeout: 250 }).catch(() => ''));
-      await page.locator('.drawing-particles').waitFor({ state: 'detached' });
+      await activity.waitFor({ state: 'detached' });
       await page.getByRole('img', { name: '分层 SVG' }).evaluate(image => image.decode());
       await page.getByRole('textbox', { name: '绘制指令' }).waitFor();
       if (process.env.INKFRAME_TEST_PROP) {
@@ -347,6 +391,7 @@ async function check() {
         assert.ok(body && layers.some(layer => /杯盖|瓶盖/.test(layer.label)), JSON.stringify(layers));
         await page.getByRole('button', { name: body.label, exact: true }).click();
         await page.getByRole('button', { name: '导出图层' }).click();
+        await page.getByRole('dialog', { name: '导出图层' }).getByRole('button', { name: '导出', exact: true }).click();
         await page.getByText('SVG 已导出').waitFor();
         assert.deepEqual(readSvg(await readFile(exportPath, 'utf8')).layers.map(layer => layer.id), [body.id]);
         if (screenshot) await page.screenshot({ path: screenshot });
@@ -396,7 +441,7 @@ async function check() {
           await page.getByRole('button', { name: '肤色底', exact: true }).click();
           await page.getByRole('textbox', { name: '绘制指令' }).fill(prompt);
           await page.getByRole('button', { name: '发送修改' }).click();
-          await page.getByRole('timer', { name: '绘制用时' }).waitFor();
+          await page.getByRole('timer', { name: '绘制总耗时' }).waitFor();
           await page.getByRole('button', { name: new RegExp('v' + number + ' · 修改版') }).waitFor({ timeout: 120000 })
             .catch(async error => {
               console.error(await page.locator('.run-log, .resume-error, .toast').allTextContents());

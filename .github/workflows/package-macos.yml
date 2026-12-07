@@ -137,6 +137,19 @@ jobs:
               assert.equal(await fs.realpath(status.cli.file), await fs.realpath(process.env.INKFRAME_TEST_CODEX));
               assert.equal(status.cli.version, '0.172.0');
               assert.equal(status.state, 'credentials', status.error);
+              const rendered = await app.evaluate(async ({ app }) => {
+                const { createRequire } = process.getBuiltinModule('node:module');
+                const path = process.getBuiltinModule('node:path');
+                const load = createRequire(path.join(app.getAppPath(), 'package.json'));
+                const { renderViews } = load('./desktop/drawing-render.cjs');
+                const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">'
+                  + '<g id="part"><rect width="20" height="20"/></g></svg>';
+                const { frames } = await renderViews(svg, { views: [
+                  { kind: 'full' }, { kind: 'crop', box: [2, 2, 10, 10] }, { kind: 'layers', layers: ['part'] },
+                ] });
+                return frames.map(frame => frame.png.subarray(0, 8).toString('hex'));
+              });
+              assert.deepEqual(rendered, Array(3).fill('89504e470d0a1a0a'));
               const offset = await page.locator('.brand').evaluate(brand => brand.getBoundingClientRect().left);
               assert.ok(offset >= 96);
               const target = path.join(profile, 'release.svg');
@@ -144,6 +157,9 @@ jobs:
                 dialog.showSaveDialog = async () => ({ canceled: false, filePath });
               }, target);
               await page.getByRole('button', { name: '导出 SVG', exact: true }).click();
+              const exportDialog = page.getByRole('dialog', { name: '导出 SVG' });
+              assert.ok(await exportDialog.getByRole('radio', { name: 'SVG 1.1', exact: true }).isChecked());
+              await exportDialog.getByRole('button', { name: '导出', exact: true }).click();
               await page.getByText('SVG 已导出').waitFor();
               assert.match(await fs.readFile(target, 'utf8'), /<svg[ >]/);
             } finally {

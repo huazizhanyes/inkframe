@@ -29,8 +29,9 @@ function pathData(node) {
     case 'rect': {
       const [x, y, w, h] = ['x', 'y', 'width', 'height'].map(key => n(key));
       if (w <= 0 || h <= 0) return '';
-      const rx = Math.min(w / 2, n('rx', n('ry')));
-      const ry = Math.min(h / 2, n('ry', rx));
+      const radiusX = n('rx', n('ry'));
+      const rx = Math.min(w / 2, radiusX);
+      const ry = Math.min(h / 2, n('ry', radiusX));
       if (rx <= 0 || ry <= 0) return `M${x} ${y}h${w}v${h}h${-w}Z`;
       const corner = `a${rx} ${ry} 0 0 1`;
       return `M${x + rx} ${y}h${w - 2 * rx}${corner} ${rx} ${ry}v${h - 2 * ry}${corner} ${-rx} ${ry}h${2 * rx - w}${corner} ${-rx} ${-ry}v${2 * ry - h}${corner} ${rx} ${-ry}Z`;
@@ -40,19 +41,100 @@ function pathData(node) {
       const [x, y] = ['cx', 'cy'].map(key => n(key));
       const rx = n('rx', n('r')), ry = n('ry', n('r'));
       if (rx <= 0 || ry <= 0) return '';
-      return `M${x - rx} ${y}a${rx} ${ry} 0 1 0 ${2 * rx} 0a${rx} ${ry} 0 1 0 ${-2 * rx} 0Z`;
+      return `M${x + rx} ${y}a${rx} ${ry} 0 1 1 ${-2 * rx} 0a${rx} ${ry} 0 1 1 ${2 * rx} 0Z`;
     }
     default: throw new Error('暂不支持 SVG 元素 <' + node.localName + '>。');
   }
 }
 
-function normalizedPath(data, matrix) {
+function absolutePath(data) {
   const path = svgpath(data);
   if (path.err) throw new Error(path.err);
-  path.abs().unshort().unarc();
+  path.abs().unshort();
+  if (path.segments.some(segment => !segment.slice(1).every(Number.isFinite))) {
+    throw new Error('路径坐标超出有效范围。');
+  }
+  return path;
+}
+
+function normalizedPath(data, matrix) {
+  const path = absolutePath(data).unarc();
   if (matrix) path.matrix(matrix);
   path.iterate(() => {});
   return path;
+}
+
+function cubicArc(x, y, [rx, ry, angle, large, sweep, endX, endY], tolerance) {
+  if (x === endX && y === endY) return [];
+  if (!rx || !ry) return [['L', endX, endY]];
+  const rotation = (angle % 360) * Math.PI / 180;
+  const cos = Math.cos(rotation), sin = Math.sin(rotation);
+  const dx = (x - endX) / 2, dy = (y - endY) / 2;
+  rx = Math.abs(rx);
+  ry = Math.abs(ry);
+  let u = (cos * dx + sin * dy) / rx;
+  let v = (-sin * dx + cos * dy) / ry;
+  const scale = Math.hypot(u, v);
+  if (scale > 1) {
+    rx *= scale;
+    ry *= scale;
+    u /= scale;
+    v /= scale;
+  }
+  const distance = Math.min(1, Math.hypot(u, v));
+  const offset = (large === sweep ? -1 : 1) * Math.sqrt(1 - distance ** 2);
+  const cx = offset * (v / distance), cy = -offset * (u / distance);
+  const start = Math.atan2(v - cy, u - cx);
+  const end = Math.atan2(-v - cy, -u - cx);
+  let sweepAngle = end - start;
+  if (sweep && sweepAngle < 0) sweepAngle += 2 * Math.PI;
+  if (!sweep && sweepAngle > 0) sweepAngle -= 2 * Math.PI;
+  if (![rx, ry, start, sweepAngle].every(Number.isFinite) || !sweepAngle) {
+    throw new Error('圆弧坐标超出有效范围。');
+  }
+  let count = Math.ceil(Math.abs(sweepAngle) / (Math.PI / 2));
+  while (true) {
+    const half = sweepAngle / count / 2;
+    const leading = 8 * Math.tan(half / 2) * Math.cos(half) - 4 * Math.sin(half);
+    // The squared radial error peaks at leading² / 432 on a unit arc.
+    if (Math.max(rx, ry) * leading ** 2 / 864 <= tolerance) break;
+    count *= 2;
+    if (count > 2048) throw new Error('圆弧过大，无法在误差范围内转换。');
+  }
+  const midpointX = x / 2 + endX / 2, midpointY = y / 2 + endY / 2;
+  const project = (a, b) => [midpointX + cos * rx * (a + cx) - sin * ry * (b + cy),
+    midpointY + sin * rx * (a + cx) + cos * ry * (b + cy)];
+  const step = sweepAngle / count;
+  const k = 4 / 3 * Math.tan(step / 4);
+  return Array.from({ length: count }, (_unused, index) => {
+    const a = start + step * index, b = a + step;
+    return ['C', ...project(Math.cos(a) - k * Math.sin(a), Math.sin(a) + k * Math.cos(a)),
+      ...project(Math.cos(b) + k * Math.sin(b), Math.sin(b) - k * Math.cos(b)),
+      ...(index === count - 1 ? [endX, endY] : project(Math.cos(b), Math.sin(b)))];
+  });
+}
+
+function cubicPath(data, tolerance = .01) {
+  const path = absolutePath(data);
+  const commands = [];
+  path.iterate(([command, ...values], _index, x, y) => {
+    if (!'MLHVQCAZ'.includes(command)) throw new Error('暂不支持路径指令 ' + command + '。');
+    let segment = [command, ...values];
+    if (command === 'H') segment = ['L', values[0], y];
+    if (command === 'V') segment = ['L', x, values[0]];
+    if (command === 'Q') {
+      const [cx, cy, endX, endY] = values;
+      segment = ['C', x + (cx - x) * 2 / 3, y + (cy - y) * 2 / 3,
+        endX + (cx - endX) * 2 / 3, endY + (cy - endY) * 2 / 3, endX, endY];
+    }
+    const parts = command === 'A' ? cubicArc(x, y, values, tolerance) : [segment];
+    for (const part of parts) {
+      if (!part.slice(1).every(Number.isFinite)) throw new Error('路径坐标超出有效范围。');
+      commands.push(part.join(' '));
+      if (commands.length > 100000) throw new Error('转换后的路径包含过多节点。');
+    }
+  });
+  return commands.join(' ');
 }
 
 function paintColor(raw) {
@@ -62,4 +144,4 @@ function paintColor(raw) {
   return { hex: '#' + hex, alpha: channels[3] };
 }
 
-module.exports = { children, number, pathData, normalizedPath, paintColor, transforms };
+module.exports = { children, number, pathData, absolutePath, normalizedPath, cubicPath, paintColor, transforms };

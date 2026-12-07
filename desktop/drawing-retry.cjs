@@ -5,4 +5,10 @@ function drawingFailure(message = '') {
   return 'other';
 }
 
-module.exports = { drawingFailure };
+function finalDrawingError(terminal, notified) {
+  if (!terminal) return notified;
+  if (!notified || notified === terminal || terminal.includes(notified)) return terminal;
+  return [terminal, notified].join(' · ');
+}
+
+module.exports = { drawingFailure, finalDrawingError };

@@ -1,10 +1,9 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
-const { renderAsync } = require('@resvg/resvg-js');
-const { XMLSerializer } = require('@xmldom/xmldom');
+const { isDrawable, rasterize } = require('./drawing-render.cjs');
 const { createStaticFla } = require('./fla.cjs');
-const { readSvg, previewSvg, layerDetails, selectLayers, editLayers, checkLayerEdit, checkSkinBase } = require('./svg.cjs');
+const { readSvg, previewSvg, layerDetails, selectLayers, exportDetails, svgExport, animateSvg, editLayers, checkLayerEdit, checkSkinBase } = require('./svg.cjs');
 
 const skills = {
   expression: 'layered-svg-redraw',
@@ -13,12 +12,23 @@ const skills = {
   character: 'layered-svg-character',
 };
 const characterV3Reference = 'a7917a8baa0b227c924eee6ee15c6aee3204023e28cbcd9ac397a74981f2c570';
-const serializer = new XMLSerializer();
 const referenceLimit = 15 * 1024 * 1024;
+const projectIdPattern = /^[\da-f-]{36}$/;
+const trashEntryPattern = /^(\d{13})_([\da-f-]{36})$/;
 
 function projectName(name) {
   if (typeof name !== 'string' || !name.trim()) throw new Error('请输入项目名称。');
   return name.trim().slice(0, 60);
+}
+
+async function changeTrash(action, message) {
+  try { return await action(); }
+  catch (error) {
+    if (['EACCES', 'EPERM', 'EBUSY', 'ENOTEMPTY'].includes(error.code)) {
+      throw new Error(message + '。请关闭正在使用项目文件的程序，确认项目文件夹可写后重试。', { cause: error });
+    }
+    throw error;
+  }
 }
 
 function artworkView(svg, info = svg ? readSvg(svg) : null) {
@@ -29,25 +39,18 @@ function artworkView(svg, info = svg ? readSvg(svg) : null) {
       .map(node => [node.getAttribute('id'), node]));
     for (const layer of layers) layer.children = layerDetails(groups.get(layer.id), layer.id);
   }
-  return { svg, layers, viewBox: info?.viewBox ?? null, preview: info && previewSvg(info) };
+  return { svg, layers, viewBox: info?.viewBox ?? null, preview: info && previewSvg(info),
+    exportDetails: info && exportDetails(info) };
 }
 
-async function checkDrawable({ root, viewBox }) {
-  const copy = root.cloneNode(true);
-  const scale = Math.max(viewBox[2], viewBox[3]);
-  copy.setAttribute('width', Math.max(1, Math.round(viewBox[2] / scale * 512)));
-  copy.setAttribute('height', Math.max(1, Math.round(viewBox[3] / scale * 512)));
-  let pixels;
+async function checkDrawable(info) {
+  let visible;
   try {
-    const preview = await renderAsync(serializer.serializeToString(copy));
-    pixels = preview.pixels;
+    visible = await isDrawable(info, 512);
   } catch (cause) {
     throw new Error('SVG 渲染失败，无法保存成品。', { cause });
   }
-  for (let i = 3; i < pixels.length; i += 4) {
-    if (pixels[i]) return;
-  }
-  throw new Error('SVG 渲染结果为空白，无法保存成品。');
+  if (!visible) throw new Error('SVG 渲染结果为空白，无法保存成品。');
 }
 
 async function writeJson(file, data) {
@@ -64,20 +67,75 @@ class Projects {
   }
 
   directory(id) {
-    if (!/^[\da-f-]{36}$/.test(id)) throw new Error('项目 ID 无效。');
+    if (!projectIdPattern.test(id)) throw new Error('项目 ID 无效。');
     return path.join(this.folder, id);
   }
 
   async list() {
     await fs.mkdir(this.folder, { recursive: true });
     const entries = await fs.readdir(this.folder, { withFileTypes: true });
-    const projects = await Promise.all(entries.filter(item => item.isDirectory() && /^[\da-f-]{36}$/.test(item.name))
+    const projects = await Promise.all(entries.filter(item => item.isDirectory() && projectIdPattern.test(item.name))
       .map(item => this.get(item.name).catch(() => null)));
     return projects.filter(Boolean).sort((a, b) => b.updated.localeCompare(a.updated));
   }
 
   get(id) {
     return fs.readFile(path.join(this.directory(id), 'project.json'), 'utf8').then(JSON.parse);
+  }
+
+  async trashFolder() {
+    const folder = path.join(this.folder, '.inkframe-trash');
+    await fs.mkdir(folder, { recursive: true });
+    if (!(await fs.lstat(folder)).isDirectory()) throw new Error('回收站目录无效。');
+    return folder;
+  }
+
+  async moveToTrash(id) {
+    await changeTrash(async () => {
+      const source = this.directory(id);
+      if (!(await fs.lstat(source)).isDirectory()) throw new Error('项目目录无效。');
+      const folder = await this.trashFolder();
+      await fs.rename(source, path.join(folder, Date.now() + '_' + id));
+    }, '项目移入回收站失败');
+  }
+
+  async listTrash() {
+    const folder = await this.trashFolder();
+    const entries = await fs.readdir(folder, { withFileTypes: true });
+    return Promise.all(entries.filter(entry => entry.isDirectory() && trashEntryPattern.test(entry.name))
+      .sort((a, b) => b.name.localeCompare(a.name)).map(async entry => {
+        const [date, id] = entry.name.split('_');
+        const item = await fs.readFile(path.join(folder, entry.name, 'project.json'), 'utf8')
+          .then(JSON.parse).catch(() => null);
+        return { id, key: entry.name, deletedAt: Number(date), name: item?.name || '未命名项目',
+          versionCount: item?.versions?.length ?? 0, canRestore: item?.id === id && Array.isArray(item.versions) };
+      }));
+  }
+
+  async trashEntry(key, id) {
+    if (trashEntryPattern.exec(key)?.[2] !== id || !projectIdPattern.test(id)) throw new Error('回收站项目无效。');
+    const entry = path.join(await this.trashFolder(), key);
+    if (!(await fs.lstat(entry)).isDirectory()) throw new Error('回收站项目目录无效。');
+    return entry;
+  }
+
+  async restoreTrash(key, id) {
+    const entry = await this.trashEntry(key, id);
+    const project = JSON.parse(await fs.readFile(path.join(entry, 'project.json'), 'utf8'));
+    if (project?.id !== id || !Array.isArray(project.versions)) throw new Error('项目记录损坏，无法还原。');
+    const target = this.directory(id);
+    const exists = await fs.lstat(target).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (exists) throw new Error('项目库中已有同 ID 的项目。请先处理现有项目再还原。');
+    await fs.rename(entry, target);
+    return project;
+  }
+
+  async deleteTrash(key, id) {
+    await changeTrash(async () => {
+      await fs.rm(await this.trashEntry(key, id), { recursive: true, maxRetries: 2 });
+    }, '永久删除未完成');
   }
 
   async save(project) {
@@ -137,7 +195,11 @@ class Projects {
     const info = await fs.stat(file);
     if (!info.isFile() || !info.size) throw new Error('请选择有效的图片文件。');
     if (info.size > referenceLimit) throw new Error('参考图超过 15 MB。');
-    const data = await fs.readFile(file);
+    return this.importReferenceData(project, await fs.readFile(file), path.basename(file));
+  }
+
+  async importReferenceData(project, data, name) {
+    if (!data.length) throw new Error('请选择有效的图片文件。');
     if (data.length > referenceLimit) throw new Error('参考图超过 15 MB。');
     const format = data.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) ? ['.png', 'image/png']
       : data.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex')) ? ['.jpg', 'image/jpeg']
@@ -148,7 +210,7 @@ class Projects {
     if (this.decodeImage && !await this.decodeImage(data.toString('base64'), mime)) {
       throw new Error('参考图无法解码，请检查图片是否完整。');
     }
-    const reference = { file: randomUUID() + extension, name: path.basename(file), mime };
+    const reference = { file: randomUUID() + extension, name, mime };
     if (project.versions[0]) reference.importedAtVersion = project.versions[0].id;
     const folder = path.join(this.directory(project.id), 'references');
     await fs.mkdir(folder, { recursive: true });
@@ -192,45 +254,70 @@ class Projects {
   }
 
   async saveDrawingRetry(project, retry) {
-    if (retry) project.drawingRetry = retry;
-    else delete project.drawingRetry;
-    return this.save(project);
+    const next = { ...project };
+    if (retry) next.drawingRetry = retry;
+    else delete next.drawingRetry;
+    await this.save(next);
+    if (!retry) delete project.drawingRetry;
+    return Object.assign(project, next);
   }
 
   async snapshot(project, source, details, layer, startedAt) {
-    const info = await fs.lstat(source);
-    if (!info.isFile() || info.size > 8 * 1024 * 1024) throw new Error('请输出 8 MB 以内的 SVG 文件。');
-    const svg = (await fs.readFile(source, 'utf8')).replace(/^\uFEFF/, '');
+    const svg = await this.readArtwork(source);
     return this.saveArtwork(project, svg, details, layer, startedAt);
   }
 
-  async saveArtwork(project, svg, details, layer, startedAt) {
+  async readArtwork(source) {
+    const info = await fs.lstat(source);
+    if (!info.isFile() || info.size > 8 * 1024 * 1024) throw new Error('请输出 8 MB 以内的 SVG 文件。');
+    return (await fs.readFile(source, 'utf8')).replace(/^\uFEFF/, '');
+  }
+
+  async validateArtworkStructure(project, svg, parent, layer, generated) {
     const result = readSvg(svg);
     if (layer) {
-      const base = project.versions.find(version => version.id === details.parent);
+      const base = project.versions.find(version => version.id === parent);
       if (!base) throw new Error('找不到局部修改的原始版本。');
       const original = readSvg(await fs.readFile(this.versionPath(project, base), 'utf8'));
       checkLayerEdit(original, result, layer);
     }
-    const { layers } = result;
-    if (startedAt !== undefined && project.type === 'expression' && (!layer || layer === 'skin-base')) checkSkinBase(result);
+    if (generated && project.type === 'expression' && (!layer || layer === 'skin-base')) checkSkinBase(result);
+    return result;
+  }
+
+  async validateArtwork(project, svg, parent, layer, generated) {
+    const result = await this.validateArtworkStructure(project, svg, parent, layer, generated);
     await checkDrawable(result);
     if (this.decodeImage && !await this.decodeImage(Buffer.from(previewSvg(result) ?? svg).toString('base64'), 'image/svg+xml')) {
       throw new Error('成品无法在画布中解码，未保存新版本。');
     }
+    return result;
+  }
+
+  async saveArtwork(project, svg, details, layer, startedAt, comparison) {
+    const { layers } = await this.validateArtwork(project, svg, details.parent, layer, startedAt !== undefined);
     const version = { id: randomUUID(), number: project.versions.length + 1, date: new Date().toISOString(), ...details };
     const file = this.versionPath(project, version);
     await fs.mkdir(path.dirname(file), { recursive: true });
-    await Promise.all([fs.writeFile(file, svg, 'utf8'), writeJson(path.join(path.dirname(file), 'layers.json'), layers)]);
+    await Promise.all([
+      fs.writeFile(file, svg, 'utf8'),
+      writeJson(path.join(path.dirname(file), 'layers.json'), layers),
+      comparison && fs.writeFile(path.join(path.dirname(file), 'comparison.png'), comparison),
+    ]);
     if (startedAt !== undefined) version.elapsedMs = Math.max(0, Date.now() - startedAt);
-    const thread = project.drawingThreads?.find(item => item.id === version.thread);
-    if (thread) {
-      thread.base = version.id;
-      thread.branch = false;
+    if (version.phaseMs) {
+      const earlier = Object.values(version.phaseMs).reduce((total, ms) => total + ms, 0);
+      version.phaseMs = { ...version.phaseMs, validating: Math.max(0, version.elapsedMs - earlier) };
     }
+    const saved = { ...project, versions: [version, ...project.versions] };
+    if (version.thread && project.drawingThreads) {
+      saved.drawingThreads = project.drawingThreads.map(thread => thread.id === version.thread
+        ? { ...thread, base: version.id, branch: false } : thread);
+    }
+    if (startedAt !== undefined) delete saved.drawingRetry;
+    await this.save(saved);
     if (startedAt !== undefined) delete project.drawingRetry;
-    project.versions.unshift(version);
-    return this.save(project);
+    return Object.assign(project, saved);
   }
 
   async editArtwork(project, versionId, edits, save) {
@@ -249,26 +336,42 @@ class Projects {
     return artworkView(svg, info);
   }
 
+  async thumbnail(project, versionId) {
+    const version = project.versions.find(item => item.id === versionId);
+    if (!version) return null;
+    const svg = await this.readArtwork(this.versionPath(project, version));
+    const image = await rasterize(readSvg(svg), 128);
+    return 'data:image/png;base64,' + image.toString('base64');
+  }
+
   async view(project, versionId) {
     const version = project.versions.find(item => item.id === versionId);
     const image = this.referenceFor(project, version);
-    const [reference, svg] = await Promise.all([
+    const [reference, svg, comparison] = await Promise.all([
       image ? fs.readFile(this.referencePath(project, image)).then(data =>
         'data:' + image.mime + ';base64,' + data.toString('base64')) : null,
       version ? fs.readFile(this.versionPath(project, version), 'utf8') : null,
+      version?.review ? fs.readFile(path.join(path.dirname(this.versionPath(project, version)), 'comparison.png'))
+        .then(data => 'data:image/png;base64,' + data.toString('base64')).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+          return null;
+        }) : null,
     ]);
-    return { reference, referenceName: image?.name, ...artworkView(svg) };
+    return { reference, referenceName: image?.name, comparison, comparisonVersion: comparison ? version.id : null, ...artworkView(svg) };
   }
 
-  async export(project, versionId, target, layer, format = 'svg') {
+  async export(project, versionId, target, layer, format = 'svg', fixedSize) {
     const version = project.versions.find(item => item.id === versionId);
     if (!version) throw new Error('请选择要导出的版本。');
     const svg = await fs.readFile(this.versionPath(project, version), 'utf8');
     const info = readSvg(svg);
     const { root, layers } = info;
     if (layer && !layers.some(item => item.id === layer)) throw new Error('该图层不在当前版本中。');
-    const data = format === 'fla' ? createStaticFla(info, project.name, path.basename(target, '.fla'))
-      : layer ? selectLayers(root, new Set([layer])) : svg;
+    let data;
+    if (format === 'fla') data = createStaticFla(info, project.name, path.basename(target, '.fla'));
+    else if (format === 'animate-svg') data = animateSvg(info, layer, fixedSize);
+    else if (fixedSize !== undefined) data = svgExport(info, layer, fixedSize);
+    else data = layer ? selectLayers(root, new Set([layer])) : svg;
     await fs.writeFile(target, data);
   }
 
@@ -307,4 +410,4 @@ class Projects {
   }
 }
 
-module.exports = { Projects, writeJson };
+module.exports = { Projects, writeJson, referenceLimit };

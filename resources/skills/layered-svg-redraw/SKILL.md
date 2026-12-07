@@ -52,6 +52,8 @@ description: 按参考图手工重绘可编辑的分层 SVG，适用于卡通表
 
 ## 随包工具
 
+在 Inkframe 中，优先写入 `result.svg` 并调用 `inkframe_render` 看全图和关键局部。若当前会话没有该工具，由 Inkframe 提供复核对照。将这些脚本用于独立运行本 Skill 的场景。
+
 在当前任务工作目录中调用 Skill 路径下的脚本，路径含空格时加引号。只把输出写到用户任务目录，不覆盖 Skill 自身。
 
 ```sh

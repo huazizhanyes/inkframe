@@ -6,15 +6,41 @@ const os = require('node:os');
 const path = require('node:path');
 const { Projects } = require('../desktop/projects.cjs');
 const { Codex } = require('../desktop/codex.cjs');
-const { readSvg, selectLayers, checkSkinBase } = require('../desktop/svg.cjs');
+const { readSvg, selectLayers, svgExport, animateSvg, checkSkinBase } = require('../desktop/svg.cjs');
 const { openDrawingThread } = require('../desktop/drawing-threads.cjs');
 const { validatePose, poseRoots, framePoses, animatedSvg } = require('../desktop/motion.cjs');
 const { createFla, createStaticFla } = require('../desktop/fla.cjs');
 const { drawingFailure } = require('../desktop/drawing-retry.cjs');
-const { latestRelease, releaseUrl } = require('../desktop/updates.cjs');
+const { latestRelease, releaseUrl, releaseDownloadsUrl, feishuDownloadUrl } = require('../desktop/updates.cjs');
 const { unzipSync, strFromU8 } = require('fflate');
 
 const resources = path.join(__dirname, '..', 'resources');
+
+test('SVG export preserves the layer coordinate system and validates format conversions', () => {
+  const info = readSvg('<svg xmlns="http://www.w3.org/2000/svg" width="2in" viewBox="77 10 260 520">'
+    + '<defs><linearGradient id="gradient"><stop stop-color="#fff"/></linearGradient>'
+    + '<linearGradient id="paint" href="#gradient"/><path id="shape" d="M1 2q3 6 9 3t9 3a5 3 35 1 1 8 4h3v2Z"/></defs>'
+    + '<g id="sample" fill="url(#paint)"><use href="#shape" x="80" y="12"/></g>'
+    + '<g id="extra"><path d="M0 0L1 1"/></g></svg>');
+  const standard = readSvg(svgExport(info, 'sample', true));
+  assert.deepEqual(standard.layers.map(layer => layer.id), ['sample']);
+  assert.deepEqual(standard.viewBox, info.viewBox);
+  assert.equal(standard.root.getAttribute('width'), '192');
+  assert.equal(standard.root.getAttribute('height'), '384');
+  assert.equal(standard.root.getElementsByTagName('use')[0].getAttribute('xlink:href'), '#shape');
+  const compatible = readSvg(animateSvg(info, 'sample', false));
+  assert.deepEqual(compatible.viewBox, info.viewBox);
+  assert.equal(compatible.root.hasAttribute('width'), false);
+  assert.equal(compatible.root.getElementsByTagName('use').length, 0);
+  const d = compatible.root.getElementsByTagName('path')[0].getAttribute('d');
+  assert.match(d, /^M 1 2 C 3 6 6 7 10 5 C .* 27 12 L 30 12 L 30 14 Z$/);
+  assert.ok(d.match(/\bC\b/g).length > 3);
+  const invalid = markup => readSvg('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">'
+    + '<g id="sample">' + markup + '</g></svg>');
+  assert.throws(() => svgExport(invalid('<path d="M0 0 A"/>'), null, false), /无效路径/);
+  assert.throws(() => svgExport(invalid('<use href="#missing"/>'), null, false), /缺少 SVG 引用 #missing/);
+  assert.throws(() => animateSvg(invalid('<path d="M0 0 L1e999 0"/>'), null, true), /图层「sample」/);
+});
 
 test('static FLA exports local SVG references as editable geometry', () => {
   const contents = markup => strFromU8(unzipSync(createStaticFla(readSvg(
@@ -53,6 +79,8 @@ test('update check compares formal release versions and handles unpublished repo
   await assert.rejects(latestRelease('0.10.1', async () => new Response(null, { status: 403 })), /HTTP 403/);
   await assert.rejects(latestRelease('0.10.1', release('v0.11.0-beta.1')), /正式版本号/);
   assert.equal(releaseUrl('v0.10.0'), 'https://github.com/huazizhanyes/inkframe/releases/tag/v0.10.0');
+  assert.equal(releaseDownloadsUrl, 'https://github.com/huazizhanyes/inkframe/releases/latest');
+  assert.equal(feishuDownloadUrl, 'https://my.feishu.cn/wiki/M9g1wuqkTi3VcXkmBgmcQGs8n42?from=from_copylink');
   assert.throws(() => releaseUrl('https://example.invalid'), /正式版本号/);
 });
 
@@ -185,12 +213,14 @@ test('model picker reads paginated models and preserves their API identifiers', 
       calls.push({ method, cursor: params.cursor });
       return params.cursor
         ? { data: [{ model: 'b', displayName: 'Text', inputModalities: ['text'] }], nextCursor: null }
-        : { data: [{ model: 'a', displayName: 'Image', isDefault: true, inputModalities: ['text', 'image'] }, { model: 'hidden', hidden: true }], nextCursor: 'next' };
+        : { data: [{ model: 'a', displayName: 'Image', isDefault: true, inputModalities: ['text', 'image'],
+          supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+        { model: 'hidden', hidden: true }], nextCursor: 'next' };
     },
   });
   assert.deepEqual(calls, [{ method: 'model/list', cursor: null }, { method: 'model/list', cursor: 'next' }]);
   assert.deepEqual(catalog, [
-    { id: 'a', name: 'Image', default: true, image: true },
+    { id: 'a', name: 'Image', default: true, image: true, efforts: ['low', 'high'] },
     { id: 'b', name: 'Text', default: false, image: false },
   ]);
 });

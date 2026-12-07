@@ -51,7 +51,7 @@ async function check() {
     }, { root: path.join(__dirname, '..'), profile });
     await page.reload();
     await page.getByText('8 个对象图层').waitFor();
-    await page.waitForFunction(() => document.querySelector('[aria-label="Codex 模型"]')?.value === 'gpt-6.2-sol');
+    await page.locator('[aria-label="Codex 模型与推理"][title="6.2 Sol · 高"]').waitFor();
   }
   const button = name => page.getByRole('button', { name, exact: true });
   const dialog = () => page.getByRole('dialog', { name: '动态表情' });

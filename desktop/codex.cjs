@@ -135,7 +135,7 @@ class Codex extends EventEmitter {
     lines.on('line', line => this.receive(line));
     this.ready = this.request('initialize', {
       clientInfo: { name, title: productName, version },
-      capabilities: { experimentalApi: false, requestAttestation: false },
+      capabilities: { experimentalApi: true, requestAttestation: false },
     }).then(() => this.send({ method: 'initialized' }));
   }
 
@@ -167,7 +167,7 @@ class Codex extends EventEmitter {
     let message;
     try { message = JSON.parse(line); } catch { return; }
     if (message.method && Object.hasOwn(message, 'id')) {
-      this.send({ id: message.id, error: { code: -32601, message: 'Interactive tool unavailable in Inkframe' } });
+      this.respond(message).catch(error => this.disconnect(error));
       return;
     }
     if (message.method) {
@@ -180,6 +180,19 @@ class Codex extends EventEmitter {
     clearTimeout(pending.timer);
     if (message.error) pending.reject(Object.assign(new Error(message.error.message), { rpc: message.error }));
     else pending.resolve(message.result);
+  }
+
+  async respond({ id, method, params }) {
+    if (method !== 'item/tool/call' || !this.callTool) {
+      this.send({ id, error: { code: -32601, message: 'Interactive tool unavailable in Inkframe' } });
+      return;
+    }
+    let result;
+    try { result = await this.callTool(params); }
+    catch (error) {
+      result = { success: false, contentItems: [{ type: 'inputText', text: error.message }] };
+    }
+    if (!this.closed) this.send({ id, result });
   }
 
   disconnect(error) {
@@ -205,6 +218,9 @@ class Codex extends EventEmitter {
           name: model.displayName || model.model,
           default: model.isDefault === true,
           image: !model.inputModalities || model.inputModalities.includes('image'),
+          ...(Array.isArray(model.supportedReasoningEfforts) && {
+            efforts: model.supportedReasoningEfforts.map(option => option.reasoningEffort).filter(Boolean),
+          }),
         });
       }
       cursor = page.nextCursor;

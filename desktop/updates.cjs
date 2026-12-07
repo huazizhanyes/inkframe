@@ -2,6 +2,8 @@ const semver = require('semver');
 
 const repository = 'huazizhanyes/inkframe';
 const repositoryUrl = 'https://github.com/' + repository;
+const releaseDownloadsUrl = repositoryUrl + '/releases/latest';
+const feishuDownloadUrl = 'https://my.feishu.cn/wiki/M9g1wuqkTi3VcXkmBgmcQGs8n42?from=from_copylink';
 
 function releaseUrl(tag) {
   if (typeof tag !== 'string' || !semver.valid(tag) || semver.prerelease(tag)) {
@@ -29,4 +31,4 @@ async function latestRelease(current, fetchRelease = fetch) {
   return { state: semver.gt(tag, current) ? 'available' : 'current', current, tag };
 }
 
-module.exports = { repositoryUrl, latestRelease, releaseUrl };
+module.exports = { repositoryUrl, releaseDownloadsUrl, feishuDownloadUrl, latestRelease, releaseUrl };

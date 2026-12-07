@@ -1,8 +1,11 @@
 const { DOMParser, XMLSerializer } = require('@xmldom/xmldom');
+const { absolutePath, cubicPath, pathData, transforms } = require('./vector.cjs');
 
+const svgLimit = 8 * 1024 * 1024;
 const svgNs = 'http://www.w3.org/2000/svg';
 const inkscapeNs = 'http://www.inkscape.org/namespaces/inkscape';
 const xmlns = 'http://www.w3.org/2000/xmlns/';
+const xlinkNs = 'http://www.w3.org/1999/xlink';
 const shapes = new Set(['path', 'rect', 'circle', 'ellipse', 'line', 'polygon', 'polyline', 'text', 'use']);
 const childElements = node => Array.from(node.childNodes).filter(child => child.nodeType === 1);
 const elements = new Set([
@@ -10,12 +13,21 @@ const elements = new Set([
   'stop', 'clipPath', 'mask', 'pattern', 'symbol', 'tspan',
 ]);
 const foreground = new Set(['title', 'desc', 'defs']);
-const localUrl = /^url\(\s*['"]?#[\w:.-]+['"]?\s*\)$/i;
+const localUrl = /^url\(\s*['"]?#([\w:.-]+)['"]?\s*\)$/i;
 const layerId = /^[a-zA-Z0-9_][\w:.-]*$/;
 const shapeLabels = {
   path: '路径', rect: '矩形', circle: '圆形', ellipse: '椭圆', line: '线段',
   polygon: '多边形', polyline: '折线', text: '文字', use: '引用', g: '分组', svg: '子画布',
 };
+const pathShapes = new Map([
+  ['rect', ['x', 'y', 'width', 'height', 'rx', 'ry']],
+  ['circle', ['cx', 'cy', 'r']],
+  ['ellipse', ['cx', 'cy', 'rx', 'ry']],
+  ['line', ['x1', 'y1', 'x2', 'y2']],
+  ['polygon', ['points']],
+  ['polyline', ['points']],
+]);
+const pixelFactors = { '': 1, px: 1, in: 96, cm: 96 / 2.54, mm: 96 / 25.4, pt: 96 / 72, pc: 16, q: 96 / 101.6 };
 
 function layerDetails(parent, prefix) {
   const counts = new Map();
@@ -33,7 +45,7 @@ function layerDetails(parent, prefix) {
 }
 
 function readSvg(source) {
-  if (typeof source !== 'string' || Buffer.byteLength(source) > 8 * 1024 * 1024) {
+  if (typeof source !== 'string' || Buffer.byteLength(source) > svgLimit) {
     throw new Error('SVG 文件超过 8 MB。');
   }
   if (/<!DOCTYPE|<!ENTITY/i.test(source)) throw new Error('SVG 不能包含外部文档定义。');
@@ -71,7 +83,7 @@ function readSvg(source) {
       const value = attr.value.trim();
       const permitsNamespace = !attr.namespaceURI
         || attr.namespaceURI === inkscapeNs && ['label', 'groupmode'].includes(name)
-        || attr.namespaceURI === 'http://www.w3.org/1999/xlink' && name === 'href';
+        || attr.namespaceURI === xlinkNs && name === 'href';
       if (!permitsNamespace || name.startsWith('on') || name === 'style'
         || name === 'href' && !/^#[\w:.-]+$/.test(value)
         || /url\s*\(/i.test(value) && !localUrl.test(value)) {
@@ -111,6 +123,239 @@ function selectLayers(root, keep) {
     }
   }
   return new XMLSerializer().serializeToString(copy);
+}
+
+function exportDimensions(root, viewBox) {
+  const [width, height] = ['width', 'height'].map(name => {
+    const match = /^(\+?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)([a-z]*)$/i.exec(root.getAttribute(name)?.trim() ?? '');
+    const value = match ? Number(match[1]) * pixelFactors[match[2].toLowerCase()] : NaN;
+    return Number.isFinite(value) && value > 0 ? value : null;
+  });
+  return [width ?? (height && height * (viewBox[2] / viewBox[3])) ?? viewBox[2],
+    height ?? (width && width * (viewBox[3] / viewBox[2])) ?? viewBox[3]];
+}
+
+function exportDetails({ root, viewBox }) {
+  const effects = new Set();
+  for (const node of [root, ...Array.from(root.getElementsByTagName('*'))]) {
+    if (node.localName === 'text') effects.add('文字');
+    if (['linearGradient', 'radialGradient'].includes(node.localName)) effects.add('渐变');
+    if (node.localName === 'pattern') effects.add('图案填充');
+    if (node.hasAttribute('clip-path')) effects.add('裁切');
+    if (node.hasAttribute('mask')) effects.add('遮罩');
+    if (node.hasAttribute('stroke-dasharray') && node.getAttribute('stroke-dasharray') !== 'none') effects.add('虚线');
+  }
+  return { dimensions: exportDimensions(root, viewBox), effects: [...effects] };
+}
+
+function validateExportReferences(root) {
+  const nodes = [root, ...Array.from(root.getElementsByTagName('*'))];
+  const ids = new Set(nodes.map(node => node.getAttribute('id')).filter(Boolean));
+  for (const node of nodes) {
+    for (const attr of Array.from(node.attributes)) {
+      if (attr.namespaceURI === xmlns) continue;
+      const value = attr.value.trim();
+      const target = attr.localName === 'href' ? value.slice(1) : localUrl.exec(value)?.[1];
+      if (target && !ids.has(target)) throw new Error('导出范围内缺少 SVG 引用 #' + target + '。');
+    }
+  }
+}
+
+function svg11(root, viewBox, fixedSize) {
+  root.setAttribute('version', '1.1');
+  let usesXlink = false;
+  for (const node of Array.from(root.getElementsByTagName('*'))) {
+    if (node.hasAttribute('href')) {
+      node.setAttributeNS(xlinkNs, 'xlink:href', node.getAttribute('href'));
+      node.removeAttribute('href');
+      usesXlink = true;
+    }
+  }
+  if (usesXlink) root.setAttributeNS(xmlns, 'xmlns:xlink', xlinkNs);
+  if (fixedSize === true) {
+    const [width, height] = exportDimensions(root, viewBox);
+    if (![width, height].every(value => Number.isFinite(value) && value > 0)) throw new Error('固定画布尺寸无效。');
+    root.setAttribute('width', width);
+    root.setAttribute('height', height);
+  } else if (fixedSize === false) {
+    root.removeAttribute('width');
+    root.removeAttribute('height');
+  }
+}
+
+function normalizePaths(root, viewBox, fixedSize) {
+  const [width, height] = fixedSize === false ? viewBox.slice(2) : exportDimensions(root, viewBox);
+  const viewportScale = Math.max(1, width / viewBox[2], height / viewBox[3]);
+  const stack = [{ node: root, scale: viewportScale, label: '' }];
+  let pathBytes = 0;
+  while (stack.length) {
+    const { node, scale, label } = stack.pop();
+    const name = node.localName;
+    const transform = node.getAttribute('transform');
+    let localScale = scale;
+    if (transform && transform.trim() !== 'none') {
+      const [a, b, c, d] = transforms(transform).toArray();
+      // The matrix norms give an upper bound on the distance magnification.
+      localScale *= Math.sqrt(Math.max(Math.abs(a) + Math.abs(b), Math.abs(c) + Math.abs(d))
+        * Math.max(Math.abs(a) + Math.abs(c), Math.abs(b) + Math.abs(d)));
+    }
+    if (name === 'path' || pathShapes.has(name)) {
+      try {
+        if (!Number.isFinite(localScale)) throw new Error('图形变换超出有效范围。');
+        const data = cubicPath(pathData(node), .05 / Math.max(1, localScale));
+        pathBytes += Buffer.byteLength(data);
+        if (pathBytes > svgLimit) throw new Error('转换后的路径数据超过 8 MB。');
+        if (data && name !== 'path') {
+          const path = node.ownerDocument.createElementNS(svgNs, 'path');
+          for (const attr of Array.from(node.attributes)) {
+            if (!pathShapes.get(name).includes(attr.name)) path.setAttributeNS(attr.namespaceURI, attr.name, attr.value);
+          }
+          path.setAttribute('d', data);
+          node.parentNode.replaceChild(path, node);
+        } else if (data) node.setAttribute('d', data);
+      } catch (error) {
+        throw new Error('Animate 兼容导出无法转换' + (label ? '图层「' + label + '」的' : '定义中的')
+          + '<' + name + '>。' + error.message, { cause: error });
+      }
+    }
+    for (const child of childElements(node).reverse()) {
+      const layer = node === root && child.localName === 'g'
+        ? child.getAttributeNS(inkscapeNs, 'label') || child.getAttribute('aria-label') || child.getAttribute('id') : label;
+      stack.push({ node: child, scale: localScale, label: layer });
+    }
+  }
+}
+
+function svgExport(info, layer, fixedSize) {
+  const selected = layer ? readSvg(selectLayers(info.root, new Set([layer]))) : info;
+  const copy = selected.root.cloneNode(true);
+  validateExportReferences(copy);
+  for (const node of Array.from(copy.getElementsByTagNameNS(svgNs, 'path'))) {
+    try { absolutePath(node.getAttribute('d') ?? ''); }
+    catch (error) { throw new Error('SVG 导出遇到无效路径。' + error.message, { cause: error }); }
+  }
+  svg11(copy, info.viewBox, fixedSize);
+  const output = new XMLSerializer().serializeToString(copy);
+  readSvg(output);
+  return output;
+}
+
+// Some SVG importers skip <use>. Keep the referenced shapes editable and
+// preserve the instance's inherited paint and transform on its wrapper.
+function animateSvg(info, layer, fixedSize) {
+  const { root } = info;
+  const document = root.ownerDocument;
+  const copy = root.cloneNode(true);
+  const definitions = new Map(Array.from(root.getElementsByTagName('*'))
+    .map(node => [node.getAttribute('id'), node]).filter(([id]) => id));
+  const ids = new Set(definitions.keys());
+  const serializer = new XMLSerializer();
+  const sizes = new Map();
+  if (root.hasAttribute('id')) ids.add(root.getAttribute('id'));
+  const targets = new Set([...shapes, 'g', 'svg', 'symbol']);
+  let nextId = 0;
+  let references = 0;
+  let clonedElements = 0;
+  let clonedBytes = 0;
+
+  function renameIds(node) {
+    const nodes = [node, ...Array.from(node.getElementsByTagName('*'))];
+    const replacements = new Map();
+    for (const element of nodes) {
+      const id = element.getAttribute('id');
+      if (!id) continue;
+      let name;
+      do { name = 'inkframe-instance-' + ++nextId; } while (ids.has(name));
+      ids.add(name);
+      replacements.set(id, name);
+      element.setAttribute('id', name);
+    }
+    for (const element of nodes) {
+      for (const attr of Array.from(element.attributes)) {
+        const old = attr.value.trim();
+        const href = attr.localName === 'href';
+        const target = href ? old.slice(1) : localUrl.exec(old)?.[1];
+        if (replacements.has(target)) {
+          attr.value = href ? '#' + replacements.get(target) : 'url(#' + replacements.get(target) + ')';
+        }
+      }
+    }
+  }
+
+  function expand(use, chain) {
+    if (use.parentNode?.localName === 'clipPath') {
+      throw new Error('Animate 兼容导出暂不支持裁切路径中的图形引用。');
+    }
+    const href = use.getAttribute('href') ?? use.getAttributeNS(xlinkNs, 'href');
+    const id = href?.trim().slice(1);
+    const target = definitions.get(id);
+    if (!target || !targets.has(target.localName)) throw new Error('Animate 兼容导出找不到可展开的图形引用。');
+    if (chain.includes(id)) throw new Error('Animate 兼容导出遇到循环图形引用。');
+    if (chain.length >= 32 || ++references > 4096) throw new Error('Animate 兼容导出的图形引用过多。');
+    if (!sizes.has(id)) sizes.set(id, Buffer.byteLength(serializer.serializeToString(target)));
+    clonedBytes += sizes.get(id);
+    clonedElements += 1 + target.getElementsByTagName('*').length;
+    if (clonedElements > 100000 || clonedBytes > svgLimit) throw new Error('Animate 兼容导出展开后的图形过多。');
+
+    const wrapper = document.createElementNS(svgNs, 'g');
+    for (const attr of Array.from(use.attributes)) {
+      if (!['href', 'x', 'y', 'width', 'height'].includes(attr.localName)) {
+        wrapper.setAttributeNS(attr.namespaceURI, attr.name, attr.value);
+      }
+    }
+    let shape = target.cloneNode(true);
+    if (target.localName === 'symbol') {
+      if (target.hasAttribute('refX') || target.hasAttribute('refY')) {
+        throw new Error('Animate 兼容导出暂不支持带参考点的 SVG 符号。');
+      }
+      shape = document.createElementNS(svgNs, 'svg');
+      for (const attr of Array.from(target.attributes)) shape.setAttributeNS(attr.namespaceURI, attr.name, attr.value);
+      for (const child of Array.from(target.childNodes)) shape.appendChild(child.cloneNode(true));
+    }
+    if (shape.localName === 'svg') {
+      for (const name of ['width', 'height']) {
+        if (use.hasAttribute(name)) shape.setAttribute(name, use.getAttribute(name));
+      }
+    }
+    shape = expandTree(shape, [...chain, id]);
+    renameIds(shape);
+    const offset = ['x', 'y'].map(name => {
+      const value = use.getAttribute(name)?.trim() ?? '0';
+      if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?(?:px)?$/i.test(value)
+        || !Number.isFinite(Number.parseFloat(value))) {
+        throw new Error('Animate 兼容导出需要使用数值或 px 的引用位置。');
+      }
+      return Number.parseFloat(value);
+    });
+    if (offset.some(Boolean)) {
+      const transform = wrapper.getAttribute('transform')?.trim();
+      const translate = 'translate(' + offset.join(' ') + ')';
+      wrapper.setAttribute('transform', transform && transform !== 'none' ? transform + ' ' + translate : translate);
+    }
+    wrapper.appendChild(shape);
+    return wrapper;
+  }
+
+  function expandTree(node, chain) {
+    if (node.localName === 'use') return expand(node, chain);
+    for (const use of Array.from(node.getElementsByTagNameNS(svgNs, 'use'))) {
+      use.parentNode.replaceChild(expand(use, chain), use);
+    }
+    return node;
+  }
+
+  if (layer) {
+    for (const node of childElements(copy)) {
+      if (node.localName === 'g' && node.getAttribute('id') !== layer) copy.removeChild(node);
+    }
+  }
+  expandTree(copy, []);
+  normalizePaths(copy, info.viewBox, fixedSize);
+  validateExportReferences(copy);
+  svg11(copy, info.viewBox, fixedSize);
+  const output = serializer.serializeToString(copy);
+  readSvg(output);
+  return output;
 }
 
 function editLayers(svg, edits, protectSkin = false) {
@@ -211,4 +456,4 @@ function checkSkinBase({ root, viewBox }) {
   }
 }
 
-module.exports = { readSvg, previewSvg, layerDetails, selectLayers, editLayers, checkLayerEdit, checkSkinBase };
+module.exports = { readSvg, previewSvg, layerDetails, selectLayers, exportDetails, svgExport, animateSvg, editLayers, checkLayerEdit, checkSkinBase };

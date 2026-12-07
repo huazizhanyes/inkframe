@@ -12,7 +12,7 @@ function findMouth(layers) {
     ?? layers.find(layer => /(?:^|[-_])(?:mouth|lips?)(?:[-_]|$)|嘴|口型/i.test(layer.id + ' ' + layer.label))?.id ?? '';
 }
 
-export function MotionEditor({ project, version, layers, svg, model, connectionAction, close }) {
+export function MotionEditor({ project, version, layers, svg, model, effort, connectionAction, close }) {
   const [drafts, setDrafts] = useState([]);
   const [draft, setDraft] = useState(null);
   const [name, setName] = useState('');
@@ -128,6 +128,7 @@ export function MotionEditor({ project, version, layers, svg, model, connectionA
   function generate() {
     if (locked || !canGenerate || !layer) return;
     if (!model) { close(); connectionAction(); return; }
+    if (!effort) { setError('请为当前模型选择推理程度，或切换模型。'); return; }
     setError('');
     setStatus('');
     setPlaying(false);
@@ -135,7 +136,7 @@ export function MotionEditor({ project, version, layers, svg, model, connectionA
     (async () => {
       try {
         await persist();
-        const result = await api['motion-generate']({ id: project.id, version, model, layer, blink,
+        const result = await api['motion-generate']({ id: project.id, version, model, effort, layer, blink,
           prompt, draftId: draft?.id });
         if (result?.resumeFailed) {
           setError(result.message);

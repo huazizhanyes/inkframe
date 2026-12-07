@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Eye, EyeOff, GripVertical, Layers3, Trash2 } from 'lucide-react';
 
 function Tool({ icon: Icon, label, ...props }) {
@@ -9,6 +9,10 @@ export function LayerRows({ layers, selected, hidden, solo, expanded, toggleExpa
   editable, protectedId, onEdit }) {
   const [dragged, setDragged] = useState('');
   const [destination, setDestination] = useState(null);
+  const selectedRow = useRef(null);
+  useLayoutEffect(() => {
+    selectedRow.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [selected, expanded]);
   const ordered = layers.slice().reverse();
   function canMove(id, target, above) {
     return !!id && id !== target && id !== protectedId && (target !== protectedId || above);
@@ -26,7 +30,8 @@ export function LayerRows({ layers, selected, hidden, solo, expanded, toggleExpa
       const protectedLayer = key.split('/')[0] === protectedId;
       const landing = destination?.id === key ? (destination.above ? ' drop-above' : ' drop-below') : '';
       return <React.Fragment key={key}>
-        <div className={'layer-row' + (selected === key ? ' selected' : '') + (dimmed ? ' layer-hidden' : '') + landing}
+        <div ref={selected === key ? selectedRow : null} data-layer-key={key}
+          className={'layer-row' + (selected === key ? ' selected' : '') + (dimmed ? ' layer-hidden' : '') + landing}
           style={{ '--depth': depth }}
           onDragOver={editable && layer.id ? event => {
             const rect = event.currentTarget.getBoundingClientRect();
