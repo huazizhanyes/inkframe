@@ -1,82 +1,80 @@
-function resolveDrawingThread(project, base, provider, branch) {
-  const saved = project.drawingThreads?.findLast(item => item.base === (base?.id ?? null)
-    && item.branch === branch);
-  if (saved) return saved.provider === provider ? saved : null;
-  if (!branch) {
-    const versions = new Map(project.versions?.map(item => [item.id, item]));
-    for (let ancestor = base; ancestor; ancestor = versions.get(ancestor.parent)) {
-      if (ancestor.thread) {
-        return (ancestor.provider ?? 'local') === provider
-          ? { id: ancestor.thread, provider, base: base.id, branch: false, renderTool: ancestor.renderTool } : null;
-      }
-      versions.delete(ancestor.id);
+function legacyDrawingThreads(project) {
+  const known = new Map((project.drawingThreads ?? []).map(thread => [thread.id, thread]));
+  for (const version of project.versions ?? []) {
+    if (version.thread && !known.has(version.thread)) {
+      known.set(version.thread, { id: version.thread, provider: version.provider ?? 'local', renderTool: version.renderTool });
     }
-    const current = project.drawingThreads?.findLast(item => !item.branch);
-    if (current?.provider === provider) return current;
   }
-  return null;
+  const retry = project.drawingRetry;
+  if (retry?.thread) {
+    const saved = known.get(retry.thread);
+    known.set(retry.thread, { ...saved, id: retry.thread, provider: retry.provider ?? saved?.provider ?? 'local' });
+  }
+  return [...known.values()];
 }
 
-async function forkDrawingThread(server, base, context) {
-  // Verify the history before sending any drawing request. Older CLIs may ignore lastTurnId.
-  const { thread } = await server.request('thread/fork', {
-    ...context, threadId: base.thread, lastTurnId: base.turn, excludeTurns: false,
-  });
-  let head = thread.turns?.at(-1)?.id;
-  if (!head) {
-    try {
-      const { data } = await server.request('thread/turns/list', {
-        threadId: thread.id, limit: 1, sortDirection: 'desc',
-      });
-      head = data[0]?.id;
-    } catch {}
+async function openDrawingThread(server, project, provider, context, loaded, tool, chooseLegacy) {
+  let saved = project.drawingThread;
+  if (!saved) {
+    const known = legacyDrawingThreads(project);
+    const unfinished = known.find(thread => thread.id === project.drawingRetry?.thread);
+    const main = known.filter(thread => thread.branch === false);
+    saved = unfinished ?? (main.length === 1 ? main[0] : known.length === 1 ? known[0] : null);
+    if (!saved && known.length) {
+      saved = chooseLegacy && await chooseLegacy(known);
+      if (!saved || !known.includes(saved)) throw resumeError('请先确认该项目要沿用的原 Codex 会话。');
+    }
   }
-  if (head === base.turn) return thread.id;
-  await server.request('thread/archive', { threadId: thread.id }).catch(() => {});
-  return null;
-}
-
-async function openDrawingThread(server, project, base, provider, branch, context, loaded, required, tool) {
-  const saved = required ?? resolveDrawingThread(project, base, provider, branch);
   if (saved) {
-    if (saved.provider !== provider) throw resumeError('请切回该任务原来的 Codex 连接后继续。');
+    if (project.drawingRetry?.thread && project.drawingRetry.thread !== saved.id) {
+      throw resumeError('恢复记录与项目绑定的 Codex 会话不一致，请检查项目记录。');
+    }
+    if (saved.provider !== provider) throw resumeError('请切回该项目原来的 Codex 连接后继续。');
     if (!loaded.has(saved.id)) {
       try {
-        await server.request('thread/resume', { ...context, threadId: saved.id, excludeTurns: true });
+        const { thread } = await server.request('thread/resume', { ...context, threadId: saved.id, excludeTurns: true });
+        if (thread?.id !== saved.id) throw new Error('Codex 返回了不同的会话 ID。');
       } catch (cause) {
         throw resumeError('无法续接原绘制会话。请检查 Codex 连接后再试。', cause);
       }
     }
-    return { ...saved, created: false };
+    return { id: saved.id, provider: saved.provider, renderTool: !!saved.renderTool, created: false };
   }
-  if ((!branch && base?.thread)
-    || project.drawingThreads?.some(item => item.branch === branch && (!branch || item.base === base?.id))) {
-    throw resumeError('当前 Codex 连接与原绘制会话不同。请切回原连接后继续。');
+  try {
+    const { thread } = await server.request('thread/start', tool ? { ...context, dynamicTools: [tool] } : context);
+    return { id: thread.id, provider, created: true, renderTool: !!tool };
+  } catch (error) {
+    if (!tool || !error.rpc || !/dynamic.?tools|experimental|tools.*not supported/i.test(error.message)) throw error;
+    const { thread } = await server.request('thread/start', context);
+    return { id: thread.id, provider, created: true };
   }
-  let id;
-  let renderTool = false;
-  if (branch && base.thread && base.turn && (base.provider ?? 'local') === provider) {
-    id = await forkDrawingThread(server, base, context).catch(() => null);
-    if (id) renderTool = !!base.renderTool;
-  }
-  if (!id) {
-    try {
-      const { thread } = await server.request('thread/start', tool ? { ...context, dynamicTools: [tool] } : context);
-      id = thread.id;
-      renderTool = !!tool;
-    } catch (error) {
-      if (!tool || !/dynamic.?tools|experimental|tools.*not supported/i.test(error.message)) throw error;
-      const { thread } = await server.request('thread/start', context);
-      id = thread.id;
-    }
-  }
-  return { id, provider, base: base?.id ?? null, branch, created: true, ...(renderTool && { renderTool }) };
 }
 
 function resumeError(message, cause) {
   const error = new Error(message, { cause });
   error.code = 'DRAWING_RESUME_FAILED';
   return error;
+}
+
+function pendingDrawingTurn(thread, retry) {
+  const turns = thread.turns;
+  if (!Array.isArray(turns)) return { state: 'unknown' };
+  const head = turns.at(-1);
+  const marker = retry.operationId && '绘制任务编号：' + retry.operationId;
+  const turn = retry.turn ? turns.find(item => item.id === retry.turn)
+    : marker && turns.find(item => item.items?.some(entry => entry.type === 'userMessage'
+      && (entry.clientId === retry.operationId || entry.content?.some(part => part.type === 'text'
+        && part.text.split('\n').includes(marker)))));
+  const idle = thread.status?.type === 'idle';
+  if (turn?.status === 'inProgress' && thread.status?.type === 'active' && head?.id === turn.id) return { state: 'live', turn };
+  if (turn && ['idle', 'systemError'].includes(thread.status?.type)
+    && ['completed', 'failed', 'interrupted'].includes(turn.status)
+    && !turns.some(item => item.status === 'inProgress')) return { state: 'ended', turn };
+  if (idle && !turn && !retry.turn && marker && turns.every(item => Array.isArray(item.items)
+    && (!item.itemsView || item.itemsView === 'full') && ['completed', 'failed', 'interrupted'].includes(item.status))) {
+    return { state: 'absent', turn: head };
+  }
+  return { state: 'unknown' };
 }
 
 async function readDrawingHistory(server, threadId) {
@@ -115,4 +113,4 @@ async function readDrawingHistory(server, threadId) {
   return { ...thread, turns };
 }
 
-module.exports = { openDrawingThread, readDrawingHistory };
+module.exports = { openDrawingThread, readDrawingHistory, pendingDrawingTurn };

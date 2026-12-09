@@ -458,7 +458,7 @@ async function check() {
         await page.getByRole('button', { name: '从 v1 继续' }).click();
         await edit('只改肤色底，把矩形的 fill 改为 #dfa587，其他内容保持原样。', 3);
         const { finalVersion, versions: [third] } = await locateProject();
-        assert.notEqual(third.thread, first.thread);
+        assert.equal(third.thread, first.thread);
         assert.equal(third.parent, first.id);
         assert.equal(finalVersion, first.id);
         assert.equal(await versionSvg(first), original);

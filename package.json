@@ -15,13 +15,14 @@
     "start": "npm run build && node start.mjs",
     "build": "node build.mjs",
     "test": "node --test test/*.test.cjs",
-    "package": "npm run build && electron-builder --win nsis --publish never",
+    "package": "npm run build && electron-builder --config scripts/electron-builder.config.cjs --win nsis --publish never",
     "package:mac": "npm run build && electron-builder --mac dmg --publish never"
   },
   "dependencies": {
     "@resvg/resvg-js": "2.6.2",
     "@xmldom/xmldom": "0.9.12",
     "color-string": "1.9.1",
+    "electron-updater": "6.8.12",
     "fflate": "0.8.2",
     "gifenc": "1.0.3",
     "semver": "7.8.6",
@@ -53,7 +54,10 @@
       {
         "from": "resources",
         "to": "workbench",
-        "filter": ["**/*", "!codex-cli{,/**/*}"]
+        "filter": [
+          "**/*",
+          "!codex-cli{,/**/*}"
+        ]
       }
     ],
     "win": {

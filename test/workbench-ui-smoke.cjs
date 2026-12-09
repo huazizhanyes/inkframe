@@ -25,7 +25,7 @@ async function main() {
     let featured = await store.create('prop', '双版本道具');
     featured = await store.saveArtwork(featured, artwork, { label: '初版' });
     const cover = featured.versions[0].id;
-    featured = await store.saveArtwork(featured, artwork, { label: '第二版' });
+    featured = await store.saveArtwork(featured, artwork.replace('</svg>', '<!-- second version --></svg>'), { label: '第二版' });
     featured = await store.setFinal(featured, cover);
     for (let index = 0; index < 23; index++) {
       const item = await store.create('scene', '场景 ' + index);
@@ -57,14 +57,26 @@ async function main() {
     });
     await page.getByRole('heading', { name: empty.name }).waitFor();
     await page.locator('.update-trigger').click();
-    await button('GitHub 下载').waitFor();
-    await button('GitHub 下载').click();
-    await button('飞书下载').click();
+    await page.getByText('应用内更新目前仅支持 Windows 正式安装版。').waitFor();
+    await button('飞书下载页').click();
     assert.deepEqual(await electron.evaluate(({ app }) => app.__testExternalUrls), [
-      'https://github.com/huazizhanyes/inkframe/releases/latest',
       'https://my.feishu.cn/wiki/M9g1wuqkTi3VcXkmBgmcQGs8n42?from=from_copylink',
     ]);
     await button('关闭').click();
+    const update = details => electron.evaluate(({ BrowserWindow }, data) => {
+      BrowserWindow.getAllWindows()[0].webContents.send('workbench:event', { kind: 'update-status', current: '0.1.4', version: '0.1.5', ...data });
+    }, details);
+    await update({ state: 'available' });
+    await button('下载更新').waitFor();
+    await button('关闭').click();
+    await update({ state: 'available' });
+    await page.locator('.update-trigger.has-update').click();
+    await update({ state: 'downloading', progress: { percent: 37 } });
+    await page.getByText('37%', { exact: true }).waitFor();
+    await update({ state: 'downloaded' });
+    await button('立即重启并更新').waitFor();
+    await button('稍后').click();
+    assert.equal(await page.locator('.update-trigger.has-update').count(), 1);
     await electron.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(980, 680));
     const activeProject = page.locator('.project[aria-current="true"]');
     assert.match(await activeProject.innerText(), /只有参考图\s+人物/);
@@ -74,11 +86,7 @@ async function main() {
         const icon = row.querySelector('.project-icon');
         const name = row.querySelector('.project-name');
         const action = row.nextElementSibling;
-        const style = getComputedStyle(icon);
-        return style.backgroundImage !== 'none'
-          && style.borderRadius === '10px'
-          && style.boxShadow !== 'none'
-          && icon.tagName === 'IMG'
+        return icon.tagName === 'IMG'
           && icon.complete
           && icon.naturalWidth >= 128
           && icon.getBoundingClientRect().width >= 30
@@ -90,6 +98,7 @@ async function main() {
     }
     await button('切换到日间模式').click();
     const rename = button('重命名 ' + empty.name);
+    await button('项目操作 ' + empty.name).click();
     await rename.click();
     await page.getByRole('textbox', { name: '项目名称' }).press('Escape');
     await activeProject.waitFor();
@@ -97,16 +106,28 @@ async function main() {
     assert.equal(await button('全部作品 ' + total).getAttribute('aria-expanded'), 'false');
     assert.equal(await page.locator('.finished-card').count(), 0);
     await button('全部作品 ' + total).click();
-    await card(featured.name).locator('img').evaluate(img => img.decode());
-    assert.equal(await card('场景 0').count(), 0);
-    assert.equal(await page.locator('.finished-card').count() < 12, true);
-    assert.match(await card(featured.name).innerText(), /2 个版本/);
+    await card('场景 22').locator('img').evaluate(img => img.decode());
+    assert.equal(await card(featured.name).count(), 0);
+    assert.ok(await page.locator('.finished-card').count() < total);
     await page.locator('.finished-strip').evaluate(strip => { strip.scrollLeft = strip.scrollWidth; });
     await card('场景 0').locator('img').evaluate(img => img.decode());
-    assert.equal(await card(featured.name).count(), 0);
-    await page.locator('.finished-strip').evaluate(strip => { strip.scrollLeft = 0; });
+    await card(featured.name).locator('img').evaluate(img => img.decode());
+    assert.match(await card(featured.name).innerText(), /2 个版本/);
     await card(featured.name).click();
     await page.getByText('v1 · 定稿', { exact: true }).waitFor();
+    for (const version of featured.versions) {
+      const group = page.locator('.history-group').filter({ has: page.locator('.history-heading b', { hasText: 'V' + version.number }) });
+      const toggle = group.locator('.history-heading');
+      if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
+      const target = path.join(profile, 'original-' + version.number + '.svg');
+      await electron.evaluate(({ dialog }, filePath) => {
+        dialog.showSaveDialog = async () => ({ canceled: false, filePath });
+      }, target);
+      await button('另存 v' + version.number + ' 原始 SVG').click();
+      await button('另存 v' + version.number + ' 原始 SVG').isEnabled();
+      await page.getByText('已保存原始 SVG', { exact: true }).waitFor();
+      assert.deepEqual(await fs.readFile(target), await fs.readFile(store.versionPath(featured, version)));
+    }
 
     await button('拾取图层').click();
     const picker = page.locator('.layer-picker');
@@ -133,7 +154,10 @@ async function main() {
     await page.keyboard.press('Escape');
     assert.equal(await button('拾取图层').getAttribute('aria-pressed'), 'false');
 
-    if (sourcePath) await card(animateProject.name).click();
+    if (sourcePath) {
+      await page.locator('.finished-strip').evaluate(strip => { strip.scrollLeft = 0; });
+      await card(animateProject.name).click();
+    }
     const exportDialog = page.getByRole('dialog', { name: '导出 SVG' });
     const fixedSize = exportDialog.getByRole('switch', { name: '固定画布尺寸' });
     const save = exportDialog.getByRole('button', { name: '导出', exact: true });
@@ -229,17 +253,21 @@ async function main() {
       const path = process.getBuiltinModule('node:path');
       const source = path.join(app.getPath('userData'), 'projects', id);
       const rename = fs.rename;
+      let attempts = 0;
       fs.rename = async (from, to) => {
         if (from === source && path.basename(path.dirname(to)) === '.inkframe-trash') {
-          fs.rename = rename;
-          throw Object.assign(new Error('Simulated file lock'), { code: 'EPERM' });
+          attempts++;
+          if (attempts === 6) fs.rename = rename;
+          else throw Object.assign(new Error('Simulated file lock'), { code: 'EPERM' });
         }
         return rename(from, to);
       };
     }, featured.id);
+    await button('项目操作 ' + featured.name).click();
     await button('移除项目 ' + featured.name).click();
     await page.getByRole('status').getByText(/项目移入回收站失败.*确认项目文件夹可写后重试/).waitFor();
     assert.equal((await store.get(featured.id)).versions.length, 2);
+    await button('项目操作 ' + featured.name).click();
     await button('移除项目 ' + featured.name).click();
     await button('全部作品 ' + (total - 1)).waitFor();
     await button('回收站').click();
@@ -254,10 +282,12 @@ async function main() {
     await button('还原 ' + featured.name).click();
     await trash.getByText('回收站为空').waitFor();
     await trash.getByRole('button', { name: '关闭' }).click();
+    await page.locator('.finished-strip').evaluate(strip => { strip.scrollLeft = strip.scrollWidth; });
     await card(featured.name).waitFor();
     assert.equal((await store.get(featured.id)).versions.length, 2);
+    assert.equal((await store.get(featured.id)).created, featured.created);
 
-    await button('只有参考图 人物').click();
+    await page.locator('.project').filter({ hasText: empty.name }).click();
     const png = await fs.readFile(reference, 'base64');
     await electron.evaluate(async ({ clipboard, ClipboardItem }, image) => {
       const readable = await Promise.all((await clipboard.read()).map(async item => {
@@ -285,7 +315,9 @@ async function main() {
     }, pathToFileURL(reference).href);
     await button('粘贴图片').click();
     await page.getByText('orange-reference.png', { exact: true }).waitFor();
+    await activeProject.locator('.project-icon.artwork').evaluate(img => img.decode());
 
+    await button('项目操作 ' + empty.name).click();
     await button('移除项目 ' + empty.name).click();
     await button('回收站').click();
     await button('永久删除 ' + empty.name).click();

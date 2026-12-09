@@ -5,3 +5,9 @@ dist/
 project
 resources/codex-cli/
 视频栏目
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.pfx

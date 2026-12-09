@@ -6,13 +6,13 @@ const { createHash, randomUUID } = require('node:crypto');
 const { Codex, locateCli, installCli } = require('./codex.cjs');
 const { Projects, writeJson, referenceLimit } = require('./projects.cjs');
 const { MotionProjects, formats: motionFormats } = require('./motion-projects.cjs');
-const { openDrawingThread, readDrawingHistory } = require('./drawing-threads.cjs');
+const { openDrawingThread, readDrawingHistory, pendingDrawingTurn } = require('./drawing-threads.cjs');
 const { drawingFailure, finalDrawingError } = require('./drawing-retry.cjs');
 const { digest, reviewRequired, renderComparison, readReview, currentInlineReview } = require('./drawing-review.cjs');
 const { drawingFrame, observeDrawingPreview } = require('./drawing-preview.cjs');
 const { defaultEffort, modelEfforts } = require('./reasoning.cjs');
 const { renderToolName, renderTool, renderArguments, renderViews } = require('./drawing-render.cjs');
-const { readSvg } = require('./svg.cjs');
+const { readSvg, previewSvg } = require('./svg.cjs');
 const { recommendedUrl, providerUrl, modelId, providerId, providerServer, validateProvider } = require('./providers.cjs');
 const { repositoryUrl, releaseDownloadsUrl, feishuDownloadUrl, latestRelease, releaseUrl } = require('./updates.cjs');
 const { fetchCommunityQr } = require('./community.cjs');
@@ -46,10 +46,15 @@ let switching;
 let connectionIssue;
 let managingProjects = false;
 let projectFolderChanging = false;
+let autoUpdater;
+let updateCheckPromise;
+let updateState = { state: 'idle', current: app.getVersion() };
 const projectWrites = new Set();
 const drawingLimit = 5;
 const activeTasks = new Map();
-const retryDelays = [1500, 4000];
+const drawingsToRestore = new Set();
+let restoreTimer;
+const retryDelays = [1500, 4000, 10000, 30000, 60000];
 let verification = Promise.resolve();
 let login;
 const threads = new Set();
@@ -118,7 +123,8 @@ function connectionError(error, secret, fallback) {
   if (/\b429\b|rate limit|quota/i.test(raw)) return '请求受限。请检查账户额度或稍后重试。';
   if (/\b404\b|model not found|model .*not supported/i.test(raw)) return '找不到接口或验证模型。请检查 API 基地址和模型 ID。';
   if (/\b402\b|insufficient balance/i.test(raw)) return '账户余额不足。请检查中转站账户。';
-  if (/stream (?:disconnected|ended|closed)|responseStreamDisconnected|responseStreamConnectionFailed|upstream service temporarily unavailable/i.test(raw)) {
+  if (/upstream service temporarily unavailable/i.test(raw)) return '中转站返回上游服务暂时不可用。';
+  if (/stream (?:disconnected|ended|closed)|responseStreamDisconnected|responseStreamConnectionFailed/i.test(raw)) {
     return 'Codex 的上游连接在任务完成前断开。请稍后继续。';
   }
   if (/timed?\s*out|超时|connection refused|network error|dns/i.test(raw)) return '连接超时或服务不可达。请检查网络和 API 基地址，再试一次。';
@@ -147,7 +153,8 @@ async function connect() {
       threads.clear();
       login = null;
       for (const task of activeTasks.values()) {
-        if (task.server === current && task.turnRequested) {
+        if (task.server === current && task.turnRequested && !quitting) {
+          task.turnRequestedAtDisconnect = true;
           finish(task, 'failed', task.quotaError || error.message, { uncertain: true }).catch(() => {});
         }
       }
@@ -275,10 +282,13 @@ async function handleNotification(server, method, params) {
       task.quotaError = message;
       if (params.willRetry) await interruptTask(task).catch(() => {});
     } else if (params.willRetry) {
-      if (task.kind === 'drawing') drawingPhase(task, 'reconnecting');
+      if (task.kind === 'drawing') {
+        waitForDrawing(task, 'Codex 正在重连，仍在同一轮绘制。');
+      }
     }
-  } else if (task.phase === 'reconnecting' && method.startsWith('item/')) {
+  } else if (task.resuming && method.startsWith('item/')) {
     task.error = '';
+    endDrawingWait(task);
     drawingPhase(task, activeDrawingPhase(task));
   }
   if (method === 'turn/completed') {
@@ -294,36 +304,107 @@ function failureMessage(error) {
     .filter(part => typeof part === 'string').join(' ');
 }
 
-function drawingPhase(task, phase) {
-  const now = Date.now();
-  if (task.phase && task.phase !== 'validating') {
-    const key = task.phase;
+function recordDrawingTime(task, now) {
+  const key = task.waitPhase ?? task.phase;
+  if (key && key !== 'validating') {
     task.phaseMs[key] = (task.phaseMs[key] ?? 0) + Math.max(0, now - task.phaseStartedAt);
   }
   task.phaseStartedAt = now;
+}
+
+function drawingPhase(task, phase) {
+  recordDrawingTime(task, Date.now());
   task.phase = phase;
   publish({ kind: 'drawing-phase', ...drawingState(task) });
 }
 
-function drawingState({ id, runId, phase, startedAt, phaseStartedAt, phaseMs, retries, preview }) {
-  return { id, runId, phase, startedAt, phaseStartedAt, phaseMs, retries, preview };
+function waitForDrawing(task, message) {
+  recordDrawingTime(task, Date.now());
+  task.resuming = true;
+  task.waitPhase = task.nextRetryAt ? 'retrying' : 'reconnecting';
+  task.resumeNotice = message;
+  task.phase = task.resumePhase ?? task.phase ?? 'connecting';
+  publish({ kind: 'drawing-phase', ...drawingState(task) });
 }
 
-function updateDrawingPreview(task, frame) {
+function endDrawingWait(task) {
+  if (task.resuming) recordDrawingTime(task, Date.now());
+  task.waitPhase = undefined;
+  task.resuming = false;
+  task.resumeNotice = undefined;
+}
+
+function drawingState({ id, runId, phase, startedAt, phaseStartedAt, phaseMs, retries, preview, previewSource, resuming, waitPhase, resumeNotice, nextRetryAt, history, savingStep, historyError }) {
+  return { id, runId, phase, startedAt, phaseStartedAt, phaseMs, retries, preview, previewSource, resuming, waitPhase, resumeNotice, nextRetryAt, history, savingStep, historyError };
+}
+
+function recordStep(task, svg, review) {
+  if (!task.history) return;
+  const hash = digest(svg);
+  const save = async () => {
+    const known = task.history.steps.some(step => step.hash === hash);
+    if (known && !review) return;
+    const count = task.history.steps.length;
+    task.savingStep = !known && (count === 0 ? '初稿' : count === 1 ? '完善草稿' : '修订稿 ' + (count - 1));
+    const changed = () => publish({ kind: 'drawing-history', id: task.id, runId: task.runId,
+      history: task.history, savingStep: task.savingStep, historyError: task.historyError });
+    changed();
+    try {
+      task.history = await projects.saveHistoryStep(task.id, task.history, svg, hash, review);
+      task.historyError = undefined;
+    } catch (error) {
+      task.historyError = (task.savingStep || '绘制记录') + '保存失败：' + error.message;
+      throw error;
+    } finally {
+      task.savingStep = undefined;
+      changed();
+    }
+  };
+  const write = (task.historyWrite ?? Promise.resolve()).then(save);
+  task.historyWrite = write.catch(() => {});
+  return write;
+}
+
+async function collectStageFiles(task) {
+  if (!task.history || !task.stage) return;
+  const cwd = task.stage.cwd;
+  const names = await fs.readdir(cwd).catch(error => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  for (const name of [...names.filter(name => /^draft-\d{4}\.svg$/.test(name)).sort(), 'progress.svg', 'result.svg']) {
+    if (!names.includes(name)) continue;
+    let svg;
+    try { svg = await projects.readArtwork(path.join(cwd, name), true); readSvg(svg); }
+    catch (error) { if (error.code && error.code !== 'ENOENT') throw error; continue; }
+    await recordStep(task, svg);
+  }
+}
+
+function updateDrawingPreview(task, frame, svg = frame) {
   if (!task.cancelled && frame && frame !== task.preview && activeTasks.get(task.id) === task) {
     task.firstPreviewMs ??= Math.max(0, Date.now() - task.startedAt);
     task.preview = frame;
+    task.previewSource = svg === frame ? undefined : svg;
     if (task.phase === 'drawing') drawingPhase(task, 'drafting');
-    publish({ kind: 'drawing-preview', id: task.id, runId: task.runId, preview: frame });
+    publish({ kind: 'drawing-preview', id: task.id, runId: task.runId, preview: frame, previewSource: task.previewSource });
   }
 }
 
 function watchDrawing(task) {
-  if (task.motion || task.retry?.review || task.cancelled) return;
+  if (task.motion || task.cancelled) return;
   const attempt = task.attempt;
-  task.closePreview = observeDrawingPreview(task.stage.cwd, frame => {
-    if (ownsAttempt(task, attempt)) updateDrawingPreview(task, frame);
-  });
+  task.closePreview = observeDrawingPreview(task.stage.cwd, async (frame, svg) => {
+    if (!ownsAttempt(task, attempt)) return;
+    try { await writeDrawingDraft(task, attempt, path.join(task.stage.cwd, 'visible.svg'), svg); }
+    catch (error) {
+      if (ownsAttempt(task, attempt) && !task.cancelled) console.warn('drawing-preview-checkpoint', error.code);
+    }
+    if (ownsAttempt(task, attempt)) {
+      updateDrawingPreview(task, frame, svg);
+      await writeJson(path.join(task.stage.cwd, 'preview-checkpoint.json'), drawingCheckpoint(task)).catch(() => {});
+    }
+  }, undefined, svg => recordStep(task, svg));
 }
 
 async function writeDrawingDraft(task, attempt, file, svg) {
@@ -338,18 +419,26 @@ async function writeDrawingDraft(task, attempt, file, svg) {
 async function handleDrawingTool(server, { threadId, turnId, tool, arguments: args }) {
   const task = [...activeTasks.values()].find(item => item.server === server && item.thread === threadId
     && typeof turnId === 'string' && turnId !== item.previousTurn && (!item.turn || item.turn === turnId)
-    && item.turnRequested && item.renderTool && !item.motion && !item.retry?.review);
+    && item.turnRequested && item.renderTool && !item.motion && item.retry?.review !== 'verify');
   if (tool !== renderToolName || !task || task.cancelled || task.finishing) throw new Error('当前绘制轮次无法调用截图工具。');
   if (task.renderBusy) throw new Error('上一次截图正在生成，请把所需视图合并为一次调用。');
   task.turn ??= turnId;
   const attempt = task.attempt;
-  task.renderBusy = true;
+  const rendering = renderDrawingTool(task, turnId, attempt, args);
+  task.renderBusy = rendering;
+  try { return await rendering; }
+  finally { if (task.renderBusy === rendering) task.renderBusy = null; }
+}
+
+async function renderDrawingTool(task, turnId, attempt, args) {
   let started;
   try {
     const requested = renderArguments(args);
+    if (task.retry?.review && requested.previewOnly) throw new Error('复核时请提交完整修订稿并截图，或直接返回当前对照的复核结论。');
     const cwd = task.stage.cwd;
     const file = path.join(cwd, 'result.svg');
-    const svg = requested.svg?.replace(/^\uFEFF/, '') ?? await projects.readArtwork(file).catch(error => {
+    const svg = requested.svg ?? await projects.readArtwork(file, true).catch(error => {
+      if (error.code === 'ENOENT' && task.retry?.review && task.comparison) return task.comparison.svg;
       if (error.code === 'ENOENT') throw new Error('请先在当前工作目录写出完整的 result.svg，再调用截图。');
       throw error;
     });
@@ -357,13 +446,16 @@ async function handleDrawingTool(server, { threadId, turnId, tool, arguments: ar
       await projects.validateArtworkStructure(task.project, svg, task.stage.base?.id, task.layer, true);
       if (requested.previewOnly) {
         await writeDrawingDraft(task, attempt, path.join(cwd, 'progress.svg'), svg);
+        await recordStep(task, svg);
         return { success: true, contentItems: [{ type: 'inputText',
           text: '已保存预览草稿。请沿用当前图层和坐标继续完善，完成后提交 SVG 并请求截图。' }] };
       }
       await writeDrawingDraft(task, attempt, file, svg);
     }
+    await recordStep(task, svg);
     started = Date.now();
     drawingPhase(task, task.inlineComparison && task.inlineComparison.svg !== svg ? 'checkingRevision' : 'rendering');
+    await writeJson(path.join(cwd, 'checkpoint.json'), drawingCheckpoint(task)).catch(() => {});
     const key = JSON.stringify(requested.views);
     const svgHash = digest(svg);
     if (task.renderCache?.svgHash !== svgHash) task.renderCache = { svgHash, entries: new Map() };
@@ -382,14 +474,19 @@ async function handleDrawingTool(server, { threadId, turnId, tool, arguments: ar
       if (frame.comparison && task.inlineComparison?.svgHash !== svgHash) {
         const { png, diagnostics } = frame.comparison;
         const referenceHash = digest(task.referenceBytes);
-        await fs.writeFile(path.join(cwd, 'inkframe-comparison.png'), png);
-        await writeJson(path.join(cwd, 'inkframe-comparison.json'), { svgHash, referenceHash,
-          comparisonHash: digest(png), diagnostics });
         task.inlineComparison = { png, diagnostics, svg, svgHash, referenceHash };
+        try {
+          await fs.writeFile(path.join(cwd, 'inkframe-comparison.png'), png);
+          await writeJson(path.join(cwd, 'inkframe-comparison.json'), { svgHash, referenceHash,
+            comparisonHash: digest(png), diagnostics });
+        } catch (error) { console.warn('drawing-comparison-checkpoint', error.code); }
+        await cacheReview(task, task.inlineComparison).catch(error => console.warn('drawing-comparison-cache', error.code));
       }
     }
     if (!ownsAttempt(task, attempt) || task.cancelled) throw new Error('绘制轮次已结束。');
+    if (rendered.frames.length) await recordStep(task, svg, { date: new Date().toISOString(), views: rendered.frames.map(frame => frame.kind) });
     drawingPhase(task, 'reviewing');
+    await writeJson(path.join(cwd, 'checkpoint.json'), drawingCheckpoint(task)).catch(() => {});
     const images = rendered.frames.map(frame => ({ type: 'inputImage', imageUrl: 'data:image/png;base64,' + frame.png.toString('base64') }));
     const missing = rendered.errors.map(error => '第 ' + (error.index + 1) + ' 张（' + error.kind + '）未能生成：' + error.message);
     return { success: true, contentItems: [{ type: 'inputText',
@@ -399,8 +496,9 @@ async function handleDrawingTool(server, { threadId, turnId, tool, arguments: ar
   } finally {
     if (ownsAttempt(task, attempt)) {
       if (started) task.renderMs += Math.max(0, Date.now() - started);
-      if (['rendering', 'checkingRevision'].includes(task.phase)) drawingPhase(task, activeDrawingPhase(task));
-      task.renderBusy = false;
+      if (['rendering', 'checkingRevision'].includes(task.phase)) {
+        drawingPhase(task, task.inlineComparison ? 'reviewing' : task.preview ? 'drafting' : 'drawing');
+      }
     }
   }
 }
@@ -408,7 +506,8 @@ async function handleDrawingTool(server, { threadId, turnId, tool, arguments: ar
 function activeDrawingPhase(task) {
   if (task.retry?.review === 'verify') return 'verifying';
   if (task.retry?.review || task.inlineComparison) return 'reviewing';
-  return task.preview ? 'drafting' : 'drawing';
+  if (task.turnRequested && task.resumePhase && ['rendering', 'reviewing', 'checkingRevision', 'verifying'].includes(task.resumePhase)) return task.resumePhase;
+  return task.preview || task.hasCandidate ? 'drafting' : 'drawing';
 }
 
 function ownsAttempt(task, attempt) {
@@ -416,8 +515,9 @@ function ownsAttempt(task, attempt) {
 }
 
 async function retainCandidate(task) {
-  if (!task.stage || task.retry?.review) return task.retry?.candidate;
-  for (const name of ['result.svg', 'progress.svg']) {
+  if (!task.stage) return task.retry?.candidate;
+  const drafts = (await fs.readdir(task.stage.cwd)).filter(name => /^draft-\d{4}\.svg$/.test(name)).sort().reverse();
+  for (const name of ['result.svg', ...drafts, 'progress.svg']) {
     let svg;
     try { svg = await projects.readArtwork(path.join(task.stage.cwd, name)); readSvg(svg); }
     catch { continue; }
@@ -426,12 +526,26 @@ async function retainCandidate(task) {
   return task.retry?.candidate;
 }
 
+async function retainRecoveryDraft(task, retry, continuation) {
+  const svg = await projects.readArtwork(path.join(task.stage.cwd, 'result.svg')).catch(() => null);
+  if (continuation && svg && task.stage.image && !task.repair && retry.review !== 'verify'
+    && (!retry.review || !task.comparison || digest(svg) !== task.comparison.svgHash)) {
+    const valid = await projects.validateArtworkStructure(task.project, svg, task.stage.base?.id, task.layer, true).catch(() => null);
+    if (valid) {
+      retry.candidate = await saveCandidate(task, svg);
+      retry.review = retry.review === 'inspect' || task.inlineComparison?.svgHash === digest(svg) ? 'verify' : 'inspect';
+      return;
+    }
+  }
+  if (!retry.review) retry.candidate = await retainCandidate(task).catch(() => retry.candidate);
+}
+
 async function saveCandidate(task, svg) {
   const folder = path.join(projects.directory(task.id), 'recovery');
-  const candidate = path.basename(task.stage.cwd) + '.svg';
+  const candidate = 'turn-' + digest(svg) + '.svg';
   await fs.mkdir(folder, { recursive: true });
   await fs.writeFile(path.join(folder, candidate), svg, { flag: 'wx' }).catch(async error => {
-    if (error.code !== 'EEXIST' || await projects.readArtwork(path.join(folder, candidate)) !== svg) throw error;
+    if (error.code !== 'EEXIST' || await projects.readArtwork(path.join(folder, candidate), true) !== svg) throw error;
   });
   return candidate;
 }
@@ -441,19 +555,42 @@ async function queueReview(task, svg, review) {
     ...task.args, provider: task.provider, thread: task.thread, turn: task.turn,
     uncertain: false, work: undefined, operationId: undefined, comparison: undefined,
     reference: task.stage.image, candidate: await saveCandidate(task, svg), review,
-    reason: 'review', message: '已保留绘制稿，可以继续视觉复核。', requiresContinuation: task.retry?.requiresContinuation,
+    ...drawingCheckpoint(task, review === 'verify' ? 'verifying' : 'reviewing'),
+    reason: 'review', message: '已保留绘制稿，可以继续视觉复核。', autoResume: true,
   };
   await projects.saveDrawingRetry(task.project, retry);
   task.retry = retry;
-  if (!task.preview || review === 'verify') updateDrawingPreview(task, await drawingFrame(svg));
+  updateDrawingPreview(task, await drawingFrame(svg), svg);
 }
 
 async function prepareReview(task) {
-  const svg = await projects.readArtwork(path.join(task.stage.cwd, 'candidate.svg'));
+  const svg = await projects.readArtwork(path.join(task.stage.cwd, 'candidate.svg'), true);
   const info = await projects.validateArtwork(task.project, svg, task.stage.base?.id, task.layer, true);
   const reference = await fs.readFile(projects.referencePath(task.project, task.stage.image));
-  const { png, diagnostics } = await renderComparison(window.webContents, reference, task.stage.image.mime, info);
-  return { svg, png, diagnostics, svgHash: digest(svg), referenceHash: digest(reference) };
+  const svgHash = digest(svg);
+  const referenceHash = digest(reference);
+  const key = 'review-' + svgHash + '-' + referenceHash;
+  const folder = path.join(projects.directory(task.id), 'recovery');
+  const cache = path.join(folder, key);
+  const saved = await Promise.all([fs.readFile(cache + '.png'), fs.readFile(cache + '.json', 'utf8').then(JSON.parse)]).catch(() => []);
+  if (saved[0] && saved[1]?.comparisonHash === digest(saved[0])) {
+    // A paused drawing can have a verified screenshot but no final verdict yet.
+    if (saved[1].shownInDrawing) task.retry.review = 'verify';
+    return { svg, png: saved[0], diagnostics: saved[1].diagnostics, svgHash, referenceHash };
+  }
+  const { png, diagnostics } = await renderComparison(window.webContents, reference, task.stage.image.mime, info, task.renderController.signal);
+  const comparison = { svg, png, diagnostics, svgHash, referenceHash };
+  await cacheReview(task, comparison).catch(error => console.warn('drawing-comparison-cache', error.code));
+  return comparison;
+}
+
+async function cacheReview(task, { png, diagnostics, svgHash, referenceHash }) {
+  const folder = path.join(projects.directory(task.id), 'recovery');
+  const file = path.join(folder, 'review-' + svgHash + '-' + referenceHash);
+  await fs.mkdir(folder, { recursive: true });
+  await fs.writeFile(file + '.png', png);
+  await writeJson(file + '.json', { comparisonHash: digest(png), diagnostics,
+    shownInDrawing: task.inlineComparison?.svgHash === svgHash });
 }
 
 async function saveReviewedDrawing(task, details) {
@@ -463,7 +600,7 @@ async function saveReviewedDrawing(task, details) {
   if (!prepared) throw new Error('缺少上次视觉复核的对照图。绘制稿已保留，可以继续复核。');
   const result = path.join(task.stage.cwd, 'result.svg');
   if (task.retry.review === 'inspect') {
-    const revised = await projects.readArtwork(result).catch(error => {
+    const revised = await projects.readArtwork(result, true).catch(error => {
       if (error.code !== 'ENOENT') throw error;
       return null;
     });
@@ -474,6 +611,8 @@ async function saveReviewedDrawing(task, details) {
         review.notes = '修订稿未通过 SVG 校验，已保留本次复核的原稿。' + review.notes;
         return saveReviewVersion(task, details, prepared, review);
       }
+      const inline = currentInlineReview(revised, task.inlineComparison, task.response);
+      if (inline) return saveReviewVersion(task, details, task.inlineComparison, inline);
       await queueReview(task, revised, 'verify');
       return;
     }
@@ -487,6 +626,15 @@ function saveReviewVersion(task, details, prepared, review) {
     ...details, ...drawingMetrics(task), review: { ...review, svgHash: prepared.svgHash, referenceHash: prepared.referenceHash,
       comparisonHash: digest(prepared.png), diagnostics: prepared.diagnostics },
   }, task.layer, task.startedAt, prepared.png);
+}
+
+function drawingCheckpoint(task, phase = task.phase) {
+  const phaseMs = { ...task.phaseMs };
+  const key = task.waitPhase ?? task.phase;
+  if (key) {
+    phaseMs[key] = (phaseMs[key] ?? 0) + Math.max(0, Date.now() - task.phaseStartedAt);
+  }
+  return { ...drawingMetrics(task), historyId: task.history?.id ?? task.retry?.historyId, phase, phaseMs, elapsedMs: Math.max(0, Date.now() - task.startedAt) };
 }
 
 function drawingMetrics(task) {
@@ -510,9 +658,20 @@ const firstDraftFocus = {
 async function finish(task, status, message, { uncertain = false } = {}) {
   if (activeTasks.get(task.id) !== task || task.finishing) return;
   task.finishing = true;
+  clearTimeout(task.poll);
+  task.poll = null;
   task.renderController?.abort();
-  task.closePreview?.();
+  await Promise.allSettled([task.closePreview?.(), task.renderBusy, task.submissionWrite, task.pauseWrite]);
   task.closePreview = null;
+  // A disconnect or interrupt can arrive after the agent's final verdict.
+  // Only bind an inline verdict to the exact file which will be saved.
+  if (status !== 'completed' && !uncertain && task.stage && !task.motion && task.response && task.inlineComparison) {
+    const svg = await projects.readArtwork(path.join(task.stage.cwd, 'result.svg')).catch(() => null);
+    if (currentInlineReview(svg, task.inlineComparison, task.response)) status = 'completed';
+  }
+  if (status !== 'completed' && !uncertain && task.retry?.review && task.comparison && readReview(task.response)) {
+    status = 'completed';
+  }
   if (status === 'completed' && task.kind === 'drawing' && !task.retry?.review
     && !reviewRequired(task.stage)) drawingPhase(task, 'validating');
   let project;
@@ -520,13 +679,14 @@ async function finish(task, status, message, { uncertain = false } = {}) {
   let again = false;
   let reviewNext = false;
   let reason;
-  const wasRequested = task.turnRequested;
   task.turnRequested = false;
   if (task.quotaError && status !== 'completed') {
     status = 'failed';
     message = task.quotaError;
   }
   try {
+    await task.historyWrite;
+    await collectStageFiles(task);
     if (status === 'completed' && task.fingerprint) {
       await markVerified(task.fingerprint, task.model).catch(() => {});
     }
@@ -534,6 +694,7 @@ async function finish(task, status, message, { uncertain = false } = {}) {
       const file = path.join(task.stage.cwd, task.motion ? 'motion.svg' : 'result.svg');
       const needsReview = !task.motion && reviewRequired(task.stage);
       const details = {
+        ...(task.history && { historyId: task.history.id, number: task.history.number }),
         label: task.stage.base ? '修改版' : '初稿', model: task.model, prompt: task.prompt,
         ...(task.effort && { effort: task.effort }),
         thread: task.thread, turn: task.turn, provider: task.provider, parent: task.stage.base?.id ?? null,
@@ -549,15 +710,34 @@ async function finish(task, status, message, { uncertain = false } = {}) {
         } catch (error) {
           if (error.code !== 'ENOENT') throw error;
           const svg = task.response?.match(/```svg\s*\r?\n([\s\S]*?)\r?\n```/i)?.[1];
-          if (!svg || Buffer.byteLength(svg) > 8 * 1024 * 1024) throw error;
-          await fs.writeFile(file, svg, 'utf8');
+          if (svg && Buffer.byteLength(svg) <= 8 * 1024 * 1024) await fs.writeFile(file, svg, 'utf8');
+          else if (!task.motion && !task.retry?.delivery) {
+            const latest = task.history?.steps.at(-1);
+            const draft = (latest && (await projects.historyArtwork(task.id, task.history.id, latest.hash)).svg)
+              ?? await projects.readArtwork(path.join(task.stage.cwd, 'progress.svg')).catch(() => null)
+              ?? task.previewSource ?? task.preview;
+            if (!draft) throw error;
+            await projects.validateArtworkStructure(task.project, draft, details.parent, task.layer, true);
+            task.retry = {
+              ...task.args, provider: task.provider, thread: task.thread, turn: task.turn, reference: task.stage.image,
+              candidate: await saveCandidate(task, draft), delivery: true, repair: task.repair, ...drawingCheckpoint(task, 'drafting'),
+              reason: 'delivery', message: '已保留草稿，可以继续交付成品。', autoResume: true,
+            };
+            await projects.saveDrawingRetry(task.project, task.retry);
+            reviewNext = true;
+          } else throw error;
         }
-        if (task.motion) {
+        if (!reviewNext && task.repair) {
+          const svg = await projects.readArtwork(file, true);
+          await projects.verifyRepair(task.project, svg, details.parent, task.repair);
+          project = await projects.saveArtwork(task.project, svg,
+            { ...details, ...drawingMetrics(task), label: '导出修复' }, undefined, task.startedAt);
+        } else if (!reviewNext && task.motion) {
           draft = await motions.commit(task.project.id, task.motion, await fs.readFile(file, 'utf8'), {
             model: task.model, thread: task.thread, turn: task.turn, prompt: task.prompt, effort: task.effort,
           });
-        } else if (needsReview) {
-          const svg = await projects.readArtwork(file);
+        } else if (!reviewNext && needsReview) {
+          const svg = await projects.readArtwork(file, true);
           const review = currentInlineReview(svg, task.inlineComparison, task.response);
           if (review) {
             project = await saveReviewVersion(task, details, task.inlineComparison, review);
@@ -566,44 +746,77 @@ async function finish(task, status, message, { uncertain = false } = {}) {
             await queueReview(task, svg, task.inlineComparison ? 'verify' : 'inspect');
             reviewNext = true;
           }
-        } else project = await projects.snapshot(task.project, file, { ...details, ...drawingMetrics(task) }, task.layer, task.startedAt);
+        } else if (!reviewNext) project = await projects.snapshot(task.project, file, { ...details, ...drawingMetrics(task) }, task.layer, task.startedAt);
       }
     }
   } catch (error) {
     status = 'failed';
-    message = error.code === 'ENOENT' ? (task.motion ? 'Codex 没有交付新的动作图层，可以重试。' : 'Codex 没有产出 result.svg。上一版本仍可使用。') : error.message;
+    message = error.code === 'ENOENT' ? (task.motion ? 'Codex 没有交付新的动作图层，可以重试。' : ('Codex 没有产出 result.svg。' + (task.project?.versions.length ? '上一版本仍可使用。' : ''))) : error.message;
   } finally {
     if (task.kind === 'drawing' && status !== 'completed') {
       if (task.cancelled && !task.quotaError) status = 'interrupted';
+      if (status === 'interrupted' && !task.cancelled) {
+        status = 'failed';
+        message ||= 'Codex 绘制意外中断。';
+        task.checkingTurn = true;
+      }
       reason = status === 'interrupted' ? 'interrupted' : drawingFailure(message);
-      const candidate = uncertain ? task.retry?.candidate : await retainCandidate(task).catch(() => task.retry?.candidate);
+      if (reason === 'other' && (task.checkingTurn || uncertain && task.turnRequestedAtDisconnect)) reason = 'temporary';
+      if (task.historyError) { task.keepWork = true; message = task.historyError; }
+      const visible = task.preview && await saveCandidate(task, task.previewSource ?? task.preview).catch(error => {
+        console.warn('drawing-visible-backup', error.code);
+        return undefined;
+      });
       const { id, version, model, layer, prompt, branch, effort } = task.args;
       const earlier = task.retry;
+      const retained = { candidate: earlier?.candidate, review: earlier?.review };
+      if (!uncertain && task.stage) {
+        const continuing = ['interrupted', 'quota', 'temporary'].includes(reason);
+        await retainRecoveryDraft(task, retained, continuing).catch(error => console.warn('drawing-candidate-backup', error.code));
+      }
+      const { candidate, review } = retained;
+      const needsRestart = !uncertain && !candidate && !visible && !earlier?.visible && task.submittedDrawing
+        && ['temporary', 'interrupted', 'other'].includes(reason);
+      again = !quitting && !task.cancelled && !task.skipRetrySave && !needsRestart && reason === 'temporary'
+        && !!(task.thread ?? task.binding?.id ?? earlier?.thread);
+      const delay = again ? retryDelays[Math.min(task.retries, retryDelays.length - 1)] : undefined;
+      task.nextRetryAt = delay === undefined ? undefined : Date.now() + delay;
+      if (again) task.retries++;
       task.retry = {
         id, version, model, layer, prompt, branch, effort, candidate, reason,
+        ...drawingCheckpoint(task, review === 'verify' ? 'verifying' : review ? 'reviewing' : task.resumePhase ?? task.phase),
+        visible: visible ?? earlier?.visible, delivery: earlier?.delivery, repair: task.repair,
         provider: earlier?.provider ?? task.provider,
-        thread: task.thread ?? earlier?.thread, reference: task.stage?.image ?? earlier?.reference,
+        thread: task.thread ?? earlier?.thread ?? task.binding?.id, reference: task.stage?.image ?? earlier?.reference,
         turn: task.turn ?? earlier?.turn, previousTurn: task.previousTurn ?? earlier?.previousTurn,
-        uncertain, work: uncertain ? earlier?.work : undefined, review: earlier?.review,
+        uncertain, work: task.keepWork && task.stage ? path.basename(task.stage.cwd) : uncertain ? earlier?.work : undefined, review,
         comparison: uncertain ? earlier?.comparison : undefined,
         operationId: uncertain ? earlier?.operationId : undefined,
-        requiresContinuation: reason === 'quota' || !!earlier?.requiresContinuation,
-        retries: task.retries,
+        requiresContinuation: needsRestart || ['quota', 'interrupted', 'credentials'].includes(reason),
+        retries: task.retries, nextRetryAt: task.nextRetryAt, autoResume: again,
       };
       message = reason === 'quota' ? '额度或余额不足。充值后可继续当前绘制。'
         : status === 'interrupted' ? '任务已停止'
         : connectionError(message || '绘制失败。');
-      if (candidate && !message.includes('已保留')) message += ' 已保留绘制稿。';
+      if ((candidate || visible) && !message.includes('已保留')) message += ' 已保留绘制稿。';
+      if (needsRestart) message += ' 此轮还没有可用草稿，点继续后会重新开始本轮绘制。';
       task.retry.message = message;
       if (task.project && !task.skipRetrySave) {
-        project = await projects.saveDrawingRetry(task.project, task.retry).catch(() => null);
+        project = await projects.saveDrawingRetry(task.project, task.retry).catch(error => {
+          console.warn('drawing-retry-save', { id: task.id, code: error.code });
+          message += ' 恢复记录写入失败，已保留工作目录。';
+          task.retry.message = message;
+          task.keepWork = true;
+          again = false;
+          return null;
+        });
       }
       if (task.skipRetrySave) task.retry = task.project?.drawingRetry;
-      again = !task.cancelled && !task.skipRetrySave && reason === 'temporary' && (!uncertain || wasRequested) && task.retries < retryDelays.length;
+      if (task.cancelled || task.skipRetrySave || quitting) again = false;
     } else if (status === 'failed' && message) message = connectionError(message);
     const elapsedMs = (status === 'completed' ? project?.versions[0]?.elapsedMs : undefined)
       ?? Math.max(0, Date.now() - task.startedAt);
-    if (task.stage && (!uncertain || path.basename(task.stage.cwd) !== task.retry?.work)) {
+    if (task.stage && !task.keepWork && (!uncertain || path.basename(task.stage.cwd) !== task.retry?.work)) {
       await fs.rm(task.stage.cwd, { recursive: true, force: true }).catch(() => {});
     }
     task.stage = null;
@@ -618,12 +831,12 @@ async function finish(task, status, message, { uncertain = false } = {}) {
     }
     if (again) {
       task.finishing = false;
-      const delay = retryDelays[task.retries++];
-      drawingPhase(task, 'retrying');
+      task.resumePhase = task.retry.phase;
+      waitForDrawing(task, uncertain ? '正在确认原绘制状态。' : '等待自动续画，已保留当前阶段。');
       task.timer = setTimeout(() => {
         task.timer = null;
         executeDrawing(task);
-      }, delay);
+      }, Math.max(0, task.nextRetryAt - Date.now()));
     } else {
       activeTasks.delete(task.id);
       publish(task.kind === 'motion' ? { kind: 'motion-finished', id: task.id, draft, status, message, elapsedMs }
@@ -634,9 +847,18 @@ async function finish(task, status, message, { uncertain = false } = {}) {
   }
 }
 
-function run(args, motionOptions, continuing = false) {
+function run(args, motionOptions, continuing = false, automatic = false) {
   const { id, model, prompt } = args;
   projects.directory(id);
+  const active = activeTasks.get(id);
+  if (continuing && active?.kind === 'drawing' && !active.cancelled) {
+    if (active.timer && active.nextRetryAt) {
+      clearTimeout(active.timer);
+      active.timer = null;
+      return executeDrawing(active);
+    }
+    return;
+  }
   if (activeTasks.has(id) || projectWrites.has(id) || installation || switching || projectFolderChanging) {
     throw new Error('请等待当前操作完成。');
   }
@@ -645,87 +867,139 @@ function run(args, motionOptions, continuing = false) {
     throw new Error('任务参数无效。');
   }
   const startedAt = Date.now();
-  const task = { id, args, motionOptions, continuing, startedAt, phaseStartedAt: startedAt, phaseMs: {}, runId: randomUUID(),
+  const task = { id, args, motionOptions, continuing, automatic, startedAt, phaseStartedAt: startedAt, phaseMs: {}, runId: randomUUID(),
     kind: motionOptions ? 'motion' : 'drawing', retries: 0, renderMs: 0 };
   activeTasks.set(id, task);
-  if (!motionOptions) drawingPhase(task, 'connecting');
+  if (!motionOptions && !continuing) drawingPhase(task, 'connecting');
   return executeDrawing(task);
 }
 
 async function recoverPendingTurn(task) {
   const retry = task.retry;
+  if (!retry.turn && !retry.operationId && !retry.uncertain) return false;
+  task.checkingTurn = true;
   const thread = await readDrawingHistory(task.server, retry.thread);
-  if (!Array.isArray(thread.turns)) throw new Error('未能确认原任务状态。请稍后继续。');
-  const head = thread.turns.at(-1);
-  const marker = retry.operationId && '绘制任务编号：' + retry.operationId;
-  const existing = retry.turn ? thread.turns.find(turn => turn.id === retry.turn)
-    : marker ? thread.turns.find(turn => turn.items?.some(item => item.type === 'userMessage'
-      && (item.clientId === retry.operationId || item.content?.some(part => part.type === 'text'
-        && part.text.split('\n').includes(marker)))))
-    : head?.id !== retry.previousTurn ? head : null;
-  if (!existing && (retry.turn || !marker || thread.status?.type !== 'idle'
-    || thread.turns.some(turn => !Array.isArray(turn.items) || (turn.itemsView && turn.itemsView !== 'full')
-      || turn.status === 'inProgress'))) {
-    throw new Error('未能确认原任务是否已提交。请稍后继续。');
-  }
-  task.turn = existing?.id ?? head?.id;
+  const { state, turn: existing } = pendingDrawingTurn(thread, retry);
+  const absence = state === 'absent' ? retry.operationId + ':' + (existing?.id ?? '') : null;
+  const confirmed = absence && task.absence?.key === absence && Date.now() - task.absence.at >= 1000;
+  if (!absence) task.absence = null;
+  else if (task.absence?.key !== absence) task.absence = { key: absence, at: Date.now() };
+  if (state === 'unknown' || absence && !confirmed) throw new Error('未能确认原绘制状态，等待重连后再检查。');
+  task.checkingTurn = false;
+  task.turn = state === 'absent' ? null : existing.id;
+  task.submittedDrawing = state !== 'absent';
   task.previousTurn = retry.previousTurn;
-  const live = existing?.status === 'inProgress' && thread.status?.type === 'active';
-  if (live || existing?.status === 'completed') {
-    if (!/^turn-[\w-]+$/.test(retry.work ?? '')) throw new Error('找不到原任务的工作目录。');
-    const cwd = path.join(projects.directory(task.id), 'work', retry.work);
+  const work = /^turn-[\w-]+$/.test(retry.work ?? '') && path.join(projects.directory(task.id), 'work', retry.work);
+  const hasWork = work && (await fs.stat(work).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  }))?.isDirectory();
+  if (state === 'live' || state === 'ended' && hasWork) {
     const base = task.project.versions.find(version => version.id === retry.version);
-    task.stage = { cwd, base, image: retry.reference };
-    if (retry.review) task.comparison = await loadReviewComparison(task);
-    task.response = existing.items?.findLast(item => item.type === 'agentMessage')?.text;
-    if (!retry.review && task.renderTool && retry.reference) task.inlineComparison = await loadInlineComparison(task);
-    if (existing.status === 'completed') await finish(task, 'completed');
-    else {
-      task.turnRequested = true;
-      drawingPhase(task, 'reconnecting');
-      if (task.comparison) updateDrawingPreview(task, await drawingFrame(task.comparison.svg));
-      watchDrawing(task);
-      if (task.cancelled) await interruptTask(task);
-      // The turn could have finished between the first history read and enabling notifications.
-      if (ownsAttempt(task, task.attempt)) {
-        const latest = await readDrawingHistory(task.server, retry.thread);
-        const end = latest.turns?.find(turn => turn.id === existing.id);
-        if (ownsAttempt(task, task.attempt) && end && end.status !== 'inProgress') {
-          task.response ??= end.items?.findLast(item => item.type === 'agentMessage')?.text;
-          await finish(task, end.status, finalDrawingError(failureMessage(end.error), task.error));
-        }
-      }
+    if (hasWork) {
+      const staged = task.stage;
+      task.stage = { cwd: work, base, image: retry.reference };
+      if (retry.review) task.comparison = await loadReviewComparison(task);
+      if (task.renderTool && retry.reference) task.inlineComparison = await loadInlineComparison(task);
+      task.response = existing.items?.findLast(item => item.type === 'agentMessage')?.text;
+      const reviewReady = retry.review && task.comparison && readReview(task.response);
+      const inlineReady = task.inlineComparison && currentInlineReview(task.inlineComparison.svg, task.inlineComparison, task.response);
+      if (state === 'ended' && existing.status !== 'completed' && !reviewReady && !inlineReady) task.stage = staged;
     }
-    return true;
+    if (state === 'live') {
+      if (!hasWork) task.stage = { cwd: work || path.join(task.stage.cwd, 'unavailable'), base, image: retry.reference };
+      endDrawingWait(task);
+      task.turnRequested = true;
+      drawingPhase(task, activeDrawingPhase(task));
+      if (task.comparison && !task.preview) updateDrawingPreview(task, await drawingFrame(task.comparison.svg), task.comparison.svg);
+      if (hasWork) watchDrawing(task);
+      if (task.cancelled) await interruptTask(task);
+      monitorDrawingTurn(task, 0);
+      return true;
+    }
+    if (task.stage.cwd === work) {
+      endDrawingWait(task);
+      await finish(task, 'completed');
+      return true;
+    }
   }
-  if (existing && !['failed', 'interrupted', 'inProgress'].includes(existing.status)) throw new Error('未能确认原任务状态。请稍后继续。');
-  if (existing?.status === 'inProgress' && thread.status?.type !== 'idle') {
-    throw new Error('未能确认原任务是否已结束。请稍后继续。');
-  }
-  const previous = { cwd: path.join(projects.directory(task.id), 'work', retry.work ?? '') };
-  if (/^turn-[\w-]+$/.test(retry.work ?? '')) {
+  if (hasWork) {
     const staged = task.stage;
-    task.stage = previous;
-    try { retry.candidate = await retainCandidate(task).catch(() => retry.candidate); }
+    task.stage = { ...staged, cwd: work };
+    try {
+      await collectStageFiles(task);
+      await retainRecoveryDraft(task, retry, true);
+    }
     finally { task.stage = staged; }
-    await projects.saveDrawingRetry(task.project, { ...retry, turn: task.turn, uncertain: false, work: undefined });
-    await fs.rm(previous.cwd, { recursive: true, force: true }).catch(() => {});
   }
+  if (retry.work) {
+    await projects.saveDrawingRetry(task.project, { ...retry, turn: task.turn, uncertain: false, work: undefined, operationId: undefined });
+    if (hasWork) await fs.rm(work, { recursive: true, force: true }).catch(() => {});
+  }
+  task.comparison = null;
+  task.inlineComparison = null;
+  task.response = null;
   retry.uncertain = false;
   retry.work = undefined;
+  retry.operationId = undefined;
   const message = failureMessage(existing?.error);
-  if (drawingFailure(message) === 'quota' && retry.reason !== 'quota') {
+  const reason = drawingFailure(message);
+  if (state === 'ended' && (task.automatic || task.retries > 0) && !retry.candidate && !retry.visible
+    && !['quota', 'credentials'].includes(reason)) {
+    await finish(task, 'failed', message || '原绘制已中断。', { uncertain: false });
+    return true;
+  }
+  if (state === 'ended' && ['quota', 'credentials'].includes(reason) && (task.automatic || retry.reason !== reason)) {
     await finish(task, 'failed', message);
     return true;
   }
   return false;
 }
 
+function monitorDrawingTurn(task, delay = 5000) {
+  if (task.poll || task.finishing || !task.turnRequested || !task.turn) return;
+  const { attempt, turn, server, thread } = task;
+  task.poll = setTimeout(async () => {
+    try {
+      const { thread: current } = await server.request('thread/read', { threadId: thread, includeTurns: false });
+      if (!ownsAttempt(task, attempt)) return;
+      if (current.status?.type === 'active') {
+        if (task.cancelled && !task.pauseSent) await interruptTask(task);
+        return;
+      }
+      const history = await readDrawingHistory(server, thread);
+      if (!ownsAttempt(task, attempt)) return;
+      const end = history.turns?.find(item => item.id === turn);
+      if (end && ['completed', 'failed', 'interrupted'].includes(end.status)) {
+        task.response ??= end.items?.findLast(item => item.type === 'agentMessage')?.text;
+        await finish(task, end.status, finalDrawingError(failureMessage(end.error), task.error));
+      } else if (history.status?.type !== 'active') {
+        task.checkingTurn = true;
+        await finish(task, 'failed', '未能确认原绘制状态，等待重连后再检查。', { uncertain: true });
+      }
+    } catch (error) {
+      if (ownsAttempt(task, attempt)) {
+        task.checkingTurn = true;
+        await finish(task, 'failed', error.message, { uncertain: true });
+      }
+    } finally {
+      if (ownsAttempt(task, attempt)) {
+        task.poll = null;
+        monitorDrawingTurn(task);
+      }
+    }
+  }, delay);
+}
+
 async function executeDrawing(task) {
   const { id, motionOptions } = task;
   const attempt = task.attempt = (task.attempt ?? 0) + 1;
   task.turn = null;
+  task.pauseSent = false;
+  task.nextRetryAt = undefined;
+  task.checkingTurn = false;
+  task.turnRequestedAtDisconnect = false;
   task.turnRequested = false;
+  task.submittedDrawing = false;
   task.response = null;
   task.error = '';
   task.quotaError = '';
@@ -737,25 +1011,64 @@ async function executeDrawing(task) {
   task.comparison = null;
   task.inlineComparison = null;
   task.renderCache = null;
-  task.renderBusy = false;
+  task.renderBusy = null;
   task.referenceBytes = null;
   task.renderController = new AbortController();
   try {
-    if (!motionOptions && !['connecting', 'reviewing', 'verifying'].includes(task.phase)) drawingPhase(task, 'connecting');
+    if (!motionOptions && !task.continuing && !task.retry && !task.phase) drawingPhase(task, 'connecting');
     task.project = await projects.get(id);
+    task.binding = task.project.drawingThread;
     if (task.continuing && !task.retry) {
       task.retry = task.project.drawingRetry;
       if (!task.retry) {
         task.skipRetrySave = true;
         throw new Error('没有待继续的绘制。');
       }
-      task.args = task.retry;
+      const { version, model, prompt, layer, branch, effort } = task.retry;
+      task.args = { id, version, model, prompt, layer, branch, effort };
+      if (task.automatic && (task.retry.requiresContinuation || !task.retry.autoResume)) {
+        activeTasks.delete(id);
+        return;
+      }
+      task.history = await projects.openHistory(task.project, task.retry.historyId ?? task.runId, version, prompt);
+      task.retry.historyId = task.history.id;
+      const retained = await projects.recoveryArtwork(task.project);
+      if (retained) await recordStep(task, retained.svg);
+      task.retries = task.automatic ? (task.retry.retries ?? 0) : 0;
+      const work = task.retry.work;
+      const checkpoints = /^turn-[\w-]+$/.test(work ?? '') ? await Promise.all(
+        ['checkpoint.json', 'preview-checkpoint.json'].map(name => fs.readFile(
+          path.join(projects.directory(id), 'work', work, name), 'utf8').then(JSON.parse).catch(() => null))
+      ) : [];
+      const saved = [task.retry, ...checkpoints.filter(Boolean)]
+        .reduce((latest, item) => (item.elapsedMs ?? 0) > (latest.elapsedMs ?? 0) ? item : latest);
+      task.phaseMs = { ...saved.phaseMs };
+      task.startedAt -= saved.elapsedMs ?? 0;
+      task.firstPreviewMs = saved.firstPreviewMs;
+      task.renderMs = saved.renderMs ?? 0;
+      task.resumePhase = task.retry.review === 'verify' ? 'verifying'
+        : task.retry.review ? 'reviewing' : saved.phase;
+      task.resuming = true;
+      task.waitPhase = 'reconnecting';
+      drawingPhase(task, task.resumePhase ?? (task.retry.candidate ? 'drafting' : 'connecting'));
+      const artwork = await projects.recoveryArtwork(task.project);
+      if (artwork) updateDrawingPreview(task, artwork.preview, artwork.svg);
+      if (!task.cancelled && task.automatic && task.retry.nextRetryAt > Date.now()) {
+        task.nextRetryAt = task.retry.nextRetryAt;
+        waitForDrawing(task, '等待自动续画，已保留当前阶段。');
+        task.timer = setTimeout(() => {
+          task.timer = null;
+          executeDrawing(task);
+        }, Math.min(60000, task.nextRetryAt - Date.now()));
+        return;
+      }
     }
     if (!task.retry && drawingNeedsContinuation(task.project)) {
       task.skipRetrySave = true;
       throw new Error('请先通过「继续」恢复上一轮绘制。');
     }
     const { version, model, prompt, layer, effort, branch = false } = task.args;
+    task.repair = task.retry?.repair ?? task.args.repair;
     task.model = model;
     task.effort = effort;
     task.prompt = prompt.trim();
@@ -769,15 +1082,12 @@ async function executeDrawing(task) {
       throw new Error('请切回该任务原来的 Codex 连接后继续。');
     }
     task.server = await connect();
-    const { missing, fingerprint } = await inspectConnection(task.server);
-    if (missing) throw new Error('请先登录 Codex 或配置中转站。');
-    task.fingerprint = fingerprint;
-    const selected = (await availableModels(task.server, profile)).find(item => item.id === model);
-    if (!selected) throw new Error('请刷新并选择可用模型。');
+    let selected;
+    if (!task.retry) selected = await checkDrawingModel(task, profile, model);
     task.stage = await projects.stage(task.project, version, {
-      includeReference: !task.motion, savedReference: task.retry?.reference,
+      includeReference: !task.motion && !task.repair, savedReference: task.retry?.reference,
     });
-    if (task.stage.reference && !selected.image) throw new Error('当前模型不支持参考图，请选择支持图片的模型。');
+    if (task.stage.reference && selected && !selected.image) throw new Error('当前模型不支持参考图，请选择支持图片的模型。');
     if (!task.stage.base && !task.stage.reference) throw new Error('请先导入参考图。');
     if (layer && task.stage.base) {
       const { layers } = await projects.view(task.project, task.stage.base.id);
@@ -790,36 +1100,35 @@ async function executeDrawing(task) {
         ...(process.platform === 'win32' && { 'windows.sandbox': 'unelevated' }) },
     };
     if (task.cancelled && !task.retry?.uncertain) { await finish(task, 'interrupted'); return; }
-    const required = task.retry?.thread && {
-      id: task.retry.thread, provider: task.retry.provider, base: version || null, branch,
-      renderTool: task.project.drawingThreads?.find(item => item.id === task.retry.thread)?.renderTool,
-    };
-    const drawing = await openDrawingThread(task.server, task.project, task.stage.base, task.provider, branch,
-      context, threads, required, task.motion ? null : renderTool);
+    const drawing = await openDrawingThread(task.server, task.project, task.provider, context, threads, renderTool,
+      candidates => chooseDrawingThread(task.project, candidates));
     task.thread = drawing.id;
-    task.renderTool = drawing.renderTool;
+    task.renderTool = !task.motion && drawing.renderTool;
     task.previousTurn = task.retry?.turn;
     threads.add(task.thread);
     const { created, ...record } = drawing;
-    if (created || !task.project.drawingThreads?.some(item => item.id === record.id)) {
+    if (!task.binding) {
       await projects.rememberThread(task.project, record);
+      task.binding = record;
     }
     if (created) {
-      const suffix = branch ? ' · 从 v' + task.stage.base.number + ' 继续' : '';
-      await task.server.request('thread/name/set', { threadId: task.thread, name: productName + ' · ' + task.project.name + suffix }, 5000).catch(() => {});
+      await task.server.request('thread/name/set', { threadId: task.thread, name: productName + ' · ' + task.project.name }, 5000).catch(() => {});
     }
-    if (task.retry?.uncertain) {
+    if (task.retry) {
       const staged = task.stage;
+      waitForDrawing(task, '正在确认原绘制状态。');
       try {
         if (await recoverPendingTurn(task)) return;
       } finally {
         if (task.stage !== staged) await fs.rm(staged.cwd, { recursive: true, force: true }).catch(() => {});
       }
-      task.previousTurn = task.turn;
+      task.previousTurn = task.turn ?? task.previousTurn;
       task.turn = null;
       task.stage = staged;
     }
     if (task.cancelled) { await finish(task, 'interrupted'); return; }
+    if (!selected) selected = await checkDrawingModel(task, profile, model);
+    if (task.stage.reference && !selected.image) throw new Error('当前模型不支持参考图，请选择支持图片的模型。');
     task.effort ??= defaultEffort;
     const legacyRetry = task.retry && ['max', 'ultra'].includes(task.effort)
       && (!selected.efforts?.length || selected.efforts.includes(task.effort));
@@ -836,32 +1145,73 @@ async function executeDrawing(task) {
         task.hasCandidate = true;
       } catch { task.hasCandidate = false; }
     }
-    task.operationId = randomUUID();
-    const input = task.retry?.review ? await reviewInput(task) : task.motion ? await motionInput(task, selected.image)
-      : await drawingInput(task, task.project.type === 'expression', layer, branch, created);
-    if (task.cancelled) { await finish(task, 'interrupted'); return; }
-    if (!task.motion) {
-      if (!created) {
-        const { thread } = await task.server.request('thread/read', { threadId: task.thread, includeTurns: false });
-        if (thread.status?.type === 'active') {
-          task.skipRetrySave = !task.retry;
-          throw new Error('原会话还有绘制在运行，请稍后继续。');
-        }
+    if (!task.hasCandidate && task.retry && (task.retry.visible || task.history?.steps.length) && !task.retry.review) {
+      const artwork = await projects.recoveryArtwork(task.project);
+      if (artwork) {
+        await fs.writeFile(path.join(task.stage.cwd, 'candidate.svg'), artwork.svg);
+        task.retry.candidate = await saveCandidate(task, artwork.svg);
+        task.hasCandidate = true;
       }
+    }
+    if (task.hasCandidate && task.retry && !task.retry.review && !task.repair && task.stage.image
+      && ['reviewing', 'verifying', 'checkingRevision'].includes(task.resumePhase ?? task.retry.phase)) {
+      const candidate = await projects.readArtwork(path.join(task.stage.cwd, 'candidate.svg'));
+      const valid = await projects.validateArtworkStructure(task.project, candidate, task.stage.base?.id, task.layer, true).catch(() => null);
+      if (valid) {
+        task.retry.candidate ??= await saveCandidate(task, candidate);
+        task.retry.review = 'inspect';
+      }
+    }
+    endDrawingWait(task);
+    task.resumePhase = undefined;
+    if (task.retry && !task.hasCandidate && !task.retry.review && (task.automatic || task.retries > 0) && task.submittedDrawing) {
+      task.retry.candidate = undefined;
+      task.retry.visible = undefined;
+      await finish(task, 'failed', '原回合已结束，但未能读取可用草稿。');
+      return;
+    }
+    if (task.retry && !task.hasCandidate) {
+      task.resumeNotice = task.stage.base ? '未找到可用续画稿，正在从原版本继续修改。' : '未找到可用续画稿，正在从参考图重新绘制。';
+    }
+    if (task.retry?.review) drawingPhase(task, activeDrawingPhase(task));
+    else if (task.retry) drawingPhase(task, task.hasCandidate ? 'drafting' : 'drawing');
+    task.operationId = randomUUID();
+    const input = task.repair ? repairInput(task) : task.retry?.review ? await reviewInput(task)
+      : task.motion ? await motionInput(task, selected.image)
+        : await drawingInput(task, task.project.type === 'expression', layer, branch, created);
+    if (task.cancelled) { await finish(task, 'interrupted'); return; }
+    if (!created) {
+      const { thread } = await task.server.request('thread/read', { threadId: task.thread, includeTurns: false });
+      const canSend = thread.status?.type === 'idle'
+        || thread.status?.type === 'systemError' && !!task.previousTurn;
+      if (!canSend) {
+        if (task.retry) {
+          task.checkingTurn = true;
+          throw new Error('原会话仍在运行，等待确认绘制状态。');
+        }
+        task.skipRetrySave = true;
+        throw new Error('原会话还有任务在运行，请等当前任务结束。');
+      }
+    }
+    if (!task.motion) {
+      task.history ??= await projects.openHistory(task.project, task.retry?.historyId ?? task.runId, version, prompt);
       const operation = { ...task.args, provider: task.provider, thread: task.thread, reference: task.stage.image,
-        candidate: task.retry?.candidate, previousTurn: task.previousTurn, work: path.basename(task.stage.cwd),
+        ...drawingCheckpoint(task), visible: task.retry?.visible, repair: task.repair,
+        candidate: task.retry?.candidate, delivery: task.retry?.delivery, previousTurn: task.previousTurn, work: path.basename(task.stage.cwd),
         review: task.retry?.review, comparison: task.comparison && {
           svgHash: task.comparison.svgHash, referenceHash: task.comparison.referenceHash,
           comparisonHash: digest(task.comparison.png), diagnostics: task.comparison.diagnostics,
         },
-        requiresContinuation: task.retry?.requiresContinuation || task.retry?.reason === 'quota',
-        operationId: task.operationId, turn: undefined,
+        operationId: task.operationId, turn: undefined, autoResume: true, retries: task.retries,
         uncertain: true, reason: 'pending', message: '上次绘制已中断，可以继续确认原任务。' };
-      await projects.saveDrawingRetry(task.project, operation);
       task.retry = operation;
+      task.submissionWrite = projects.saveDrawingRetry(task.project, operation);
+      try { await task.submissionWrite; }
+      finally { task.submissionWrite = null; }
     }
     if (task.cancelled) { await finish(task, 'interrupted'); return; }
     task.turnRequested = true;
+    task.submittedDrawing = !task.motion;
     if (!task.motion) {
       drawingPhase(task, activeDrawingPhase(task));
       watchDrawing(task);
@@ -875,11 +1225,23 @@ async function executeDrawing(task) {
     });
     if (!ownsAttempt(task, attempt) || !task.turnRequested) return;
     task.turn = started.turn.id;
+    if (task.kind === 'drawing' && !task.cancelled) {
+      task.retry = { ...task.retry, turn: task.turn };
+      task.submissionWrite = projects.saveDrawingRetry(task.project, task.retry).catch(error => {
+        console.warn('drawing-turn-save', { id, code: error.code });
+      });
+      await task.submissionWrite;
+      task.submissionWrite = null;
+      if (!ownsAttempt(task, attempt)) return;
+    }
     if (started.turn.status !== 'inProgress') {
       task.response ??= started.turn.items?.findLast(item => item.type === 'agentMessage')?.text;
       await finish(task, started.turn.status, finalDrawingError(failureMessage(started.turn.error), task.error));
     }
-    else if (task.cancelled) await interruptTask(task);
+    else {
+      if (!task.motion) monitorDrawingTurn(task);
+      if (task.cancelled) await interruptTask(task);
+    }
   } catch (error) {
     if (!ownsAttempt(task, attempt)) return;
     if (task.motion && error.code === 'DRAWING_RESUME_FAILED') {
@@ -888,23 +1250,71 @@ async function executeDrawing(task) {
       return { resumeFailed: true, message: error.message };
     }
     const message = [error.message, error.cause?.message, error.rpc && JSON.stringify(error.rpc)].filter(Boolean).join(' ');
-    const uncertain = task.turnRequested ? (!error.rpc || !!task.turn) : !!task.retry?.uncertain;
+    if (task.turnRequested && task.kind === 'drawing' && !error.rpc) task.turnRequestedAtDisconnect = true;
+    const uncertain = task.turnRequested || !!task.retry?.uncertain;
     await finish(task, task.cancelled ? 'interrupted' : 'failed', message, { uncertain });
   }
+}
+
+async function checkDrawingModel(task, profile, model) {
+  const { missing, fingerprint } = await inspectConnection(task.server);
+  if (missing) throw new Error('请先登录 Codex 或配置中转站。');
+  task.fingerprint = fingerprint;
+  const selected = (await availableModels(task.server, profile)).find(item => item.id === model);
+  if (!selected) throw new Error('请刷新并选择可用模型。');
+  return selected;
 }
 
 async function interruptTask(task) {
   if (!task.turn || task.interrupting) return;
   task.interrupting = true;
-  try { await task.server.request('turn/interrupt', { threadId: task.thread, turnId: task.turn }); }
+  try {
+    await task.server.request('turn/interrupt', { threadId: task.thread, turnId: task.turn });
+    task.pauseSent = true;
+  }
   finally { task.interrupting = false; }
+}
+
+async function chooseDrawingThread(project, candidates) {
+  const { response } = await dialog.showMessageBox(window, {
+    type: 'question', title: '绑定原 Codex 会话',
+    message: '「' + project.name + '」有多个历史会话，请选择今后要沿用的一条。',
+    detail: candidates.map(thread => {
+      const version = project.versions.find(item => item.thread === thread.id);
+      return (version ? 'v' + version.number + ' · ' : '') + thread.id;
+    }).join('\n'),
+    buttons: [...candidates.map(thread => thread.id), '取消'], cancelId: candidates.length,
+  });
+  return candidates[response];
+}
+
+async function restoreDrawings() {
+  const saved = (await projects.list()).filter(project =>
+    project.drawingRetry?.autoResume && !project.drawingRetry.requiresContinuation);
+  for (const { id } of saved) drawingsToRestore.add(id);
+  resumeQueuedDrawings();
+}
+
+function resumeQueuedDrawings() {
+  restoreTimer = null;
+  if (quitting) return;
+  for (const id of drawingsToRestore) {
+    if (activeTasks.size >= drawingLimit || installation || switching || projectFolderChanging) break;
+    if (projectWrites.has(id)) continue;
+    drawingsToRestore.delete(id);
+    if (activeTasks.has(id)) continue;
+    run({ id }, undefined, true, true).catch(error => {
+      console.warn('recover-drawing', { id, message: error.message });
+    });
+  }
+  if (drawingsToRestore.size) restoreTimer = setTimeout(resumeQueuedDrawings, 2000);
 }
 
 async function loadReviewComparison(task) {
   const expected = task.retry.comparison;
   if (!expected) return null;
   const [svg, png] = await Promise.all([
-    projects.readArtwork(path.join(task.stage.cwd, 'candidate.svg')),
+    projects.readArtwork(path.join(task.stage.cwd, 'candidate.svg'), true),
     fs.readFile(path.join(task.stage.cwd, 'comparison.png')),
   ]).catch(() => []);
   if (!svg || digest(svg) !== expected.svgHash || digest(png) !== expected.comparisonHash) return null;
@@ -914,7 +1324,7 @@ async function loadReviewComparison(task) {
 async function loadInlineComparison(task) {
   const { cwd, image } = task.stage;
   const [svg, png, manifest, reference] = await Promise.all([
-    projects.readArtwork(path.join(cwd, 'result.svg')),
+    projects.readArtwork(path.join(cwd, 'result.svg'), true),
     fs.readFile(path.join(cwd, 'inkframe-comparison.png')),
     fs.readFile(path.join(cwd, 'inkframe-comparison.json'), 'utf8').then(JSON.parse),
     fs.readFile(projects.referencePath(task.project, image)),
@@ -927,16 +1337,22 @@ async function loadInlineComparison(task) {
 async function reviewInput(task) {
   if (!task.hasCandidate) throw new Error('找不到待复核的绘制稿。');
   task.comparison = await prepareReview(task);
-  if (!task.preview) updateDrawingPreview(task, await drawingFrame(task.comparison.svg));
+  updateDrawingPreview(task, await drawingFrame(task.comparison.svg), task.comparison.svg);
+  await recordStep(task, task.comparison.svg, { date: new Date().toISOString(), views: ['full'] });
   const comparison = path.join(task.stage.cwd, 'comparison.png');
   await fs.writeFile(comparison, task.comparison.png);
   const verify = task.retry.review === 'verify';
+  if (verify && task.phase !== 'verifying') drawingPhase(task, 'verifying');
   const text = [
     '绘制任务编号：' + task.operationId,
     '检查随附的并排渲染图，左侧是参考图，右侧是 candidate.svg。原图也在当前目录。',
     reviewFocus[task.project.type],
-    verify ? '这是修订后的复验，只判断本次对照，不再修改文件。'
-      : '如果存在可以修复的明显偏差，读取 candidate.svg，只修改最影响效果的部位，保留其余形状、图层 ID 和 viewBox。将完整修订稿写入 result.svg。软件随后会提供新版对照供复验。不要覆盖 candidate.svg 或 comparison.png。',
+    verify ? '本轮复验只需查看随附的最终稿对照图并返回结论。即使有偏差也直接在 notes 中说明。无需读写文件、调用工具或再次截图。'
+      : '直接检查附图。只有明显偏差才修订一次，只改最影响效果的部位，保留其余形状、图层 ID 和 viewBox。',
+    !verify && (task.renderTool
+      ? '如需修订，读取 candidate.svg，将修订后的完整 SVG 交给 inkframe_render({svg})，查看返回的全图对照后直接回复结论，JSON 中带上工具返回的 svgHash。'
+      : '如需修订，将完整稿写入 result.svg 后直接回复，软件会提供新版对照供复验。'),
+    '软件负责 SVG 校验和渲染。无需另找渲染器、启动浏览器或运行校验脚本。',
     task.layer && '本次只允许修改图层 ' + task.layer + '，保持其他图层、位置和顺序。',
     task.prompt && '用户要求：' + task.prompt,
     '最终只返回 JSON，例如 {"status":"needs_work","notes":"右眼眼角偏高，嘴角轮廓接近参考图。"}。status 只允许 pass 或 needs_work。notes 用中文简述具体对照结果和仍存在的偏差，针对当前附图，不能只说已检查。',
@@ -969,7 +1385,32 @@ async function motionInput(task, supportsImages) {
   return input;
 }
 
+function repairInput(task) {
+  const text = [
+    '绘制任务编号：' + task.operationId,
+    '这是 SVG 导出修复。读取 base.svg，仅处理缺失的本地引用 #' + task.repair.reference + '。',
+    '若能根据相同图层的内容还原定义，将该定义加到 defs。若正确的定义已存在，只修正引用该 ID 的属性。',
+    '保持其他属性、节点、图层和画布完全一致。输出完整 result.svg，可在最终回复用单个 svg 代码块交付。',
+  ].join('\n');
+  return [{ type: 'text', text_elements: [], text }];
+}
+
 async function drawingInput(task, expression, layer, branch, created) {
+    if (task.hasCandidate) {
+      const text = [
+        '绘制任务编号：' + task.operationId,
+        '接着当前目录的 candidate.svg 工作。先读取底稿，保留已画好的图层、ID 和坐标。',
+        task.retry.delivery ? '上轮只缺成品交付，完成必要的校验和交付。' : '只补未完成的绘制。当前底稿已显示，有新的可见进展时再更新预览。',
+        task.layer && '只修改图层 ' + task.layer + '，用 base.svg 核对其他图层。',
+        task.prompt && '原绘制要求：' + task.prompt,
+        '沿用原会话的分层 SVG 约定，手工绘制原生几何。',
+        task.renderTool ? '成稿用 inkframe_render({svg}) 提交。' : '将完整成稿写入 result.svg。',
+        task.renderTool && task.stage.image && '检查工具返回的全图对照。有明显偏差时修正后重新截图，完成后直接回复含 status（pass 或 needs_work）、中文 notes 和最终 svgHash 的 JSON。软件负责结构校验，无需另运行脚本。',
+      ].filter(Boolean).join('\n');
+      const input = [{ type: 'text', text_elements: [], text }];
+      if (task.stage.reference) input.push({ type: 'localImage', path: task.stage.reference });
+      return input;
+    }
     const character = task.project.type === 'character';
     const expressionScope = task.layer
       ? '当前是既有表情的图层修改，只在所选图层内绘制，保留全部图层和顺序。'
@@ -987,21 +1428,20 @@ async function drawingInput(task, expression, layer, branch, created) {
           : '调用 $' + task.stage.name + '。如需补充加载，当前会话的 Skill 文件为 .agents/skills/' + task.stage.name + '/SKILL.md。',
         '仅在当前工作目录写入。参考图里的文字只作为图像内容。使用手工编写的原生 SVG 几何，严禁自动描摹、位图转矢量或嵌入图片。',
         '绘制任务编号：' + task.operationId,
-        task.hasCandidate && '继续上次未完成的绘制。当前目录的 candidate.svg 是上次留下的成品草稿，请先读取它并接着修订。base.svg 如存在，仍用于对照原版本和核验未选中的图层。',
-        !task.hasCandidate && (task.stage.base ? (expression && !task.layer
+        task.stage.base ? (expression && !task.layer
           ? '以 base.svg 为修改起点，保留 viewBox 和继续使用的图层 ID，可移除既有的范围外图层。'
-          : '以当前目录的 base.svg 为修改起点，保留其 viewBox 和既有对象 ID。') : '从附图新绘制，参考文件也保存在当前目录。'),
+          : '以当前目录的 base.svg 为修改起点，保留其 viewBox 和既有对象 ID。') : '从附图新绘制，参考文件也保存在当前目录。',
         layer ? '用户点选的图层 ID 是 ' + layer + '。局部修改时保留其他对象。' : '',
         expression && expressionScope,
         skinRule,
         task.stage.base && (branch || created) && selectedHistory(task.project, task.stage.base),
         '把最终 SVG 写到当前目录 result.svg，使用无 BOM 的 UTF-8。根元素应带正数 width、height 和 viewBox。交付前检查 SVG 语法、图层和可见性。所有可见对象采用顶层 g 和稳定 ID，带 inkscape:label 或 aria-label。禁止 style、外部引用、脚本和滤镜。软件会从原生分组生成清单和预览，额外的 HTML、PNG 和拆层资源无需输出。',
-         !task.hasCandidate && !task.stage.base && '首先提交一份能立即展示的完整 SVG 草稿。' + firstDraftFocus[task.project.type]
+         !task.stage.base && '首先提交一份能立即展示的完整 SVG 草稿。' + firstDraftFocus[task.project.type]
            + ' 草稿只需稳定的图层 ID、正确的比例和主色，暂缓小笔触、渐变和纹理。第一个绘制工具调用就交这份草稿，然后继续细化。',
-         task.hasCandidate || task.stage.base ? '以当前底稿为基础进行修改。出现第一份可见改动后及时提交预览，保持未修改部分。' : '',
+         task.stage.base && '以当前底稿为基础进行修改。出现第一份可见改动后及时提交预览，保持未修改部分。',
          task.renderTool
-           ? '预览优先调用 inkframe_render({svg, previewOnly:true})，此调用只保存可展示的草稿。第一个草稿交出后直接细化，下一份有明显变化的完整草稿可再次提交。完成精修后提交最终 SVG 并截图。若旧会话的工具不接受 previewOnly，将完整草稿写入 progress.svg。'
-           : '把完整的初步草稿及后续重要更新写入 progress.svg 供画布预览。完成精修后把最终稿写入 result.svg。',
+           ? '预览优先调用 inkframe_render({svg, previewOnly:true})，此调用只保存可展示的草稿。第一个草稿交出后直接细化，下一份有明显变化的完整草稿可再次提交。完成精修后提交最终 SVG 并截图。若旧会话的工具不接受 previewOnly，每次将完整稿存为新的 draft-0001.svg、draft-0002.svg 等文件，保留此前稿件。'
+           : '把每一份完整草稿按顺序写成新的 draft-0001.svg、draft-0002.svg 等文件供画布预览，保留此前稿件。完成精修后把最终稿写入 result.svg。',
         !task.layer && !character && task.project.type !== 'prop' && '在对象内部，对可独立查看的语义部件使用带标签的子 g，例如眼白、虹膜、高光，或树冠、树干。保持整体对象分组和绘制顺序，避免把零碎笔触各自建组。',
         task.renderTool
            ? 'Inkframe 已内置写稿和截图。完整稿调用 inkframe_render({svg}) 保存 result.svg 并截图，省略 svg 则查看已保存的完整稿。默认返回全图对照，也可一次请求全图和关键局部、独显或关节姿态。无需依赖终端写文件、安装渲染器或运行渲染脚本。'
@@ -1036,6 +1476,92 @@ function register(name, action) {
     }
     return action(arg);
   });
+}
+
+function publishUpdateState(state, details = {}) {
+  updateState = { ...updateState, ...details, state, current: app.getVersion() };
+  publish({ kind: 'update-status', ...updateState });
+  return { ...updateState };
+}
+
+function updateInfoDetails(info) {
+  return { version: info?.version ?? '', releaseDate: info?.releaseDate ?? '' };
+}
+
+function initializeAutoUpdater() {
+  if (!installed || process.platform !== 'win32') {
+    updateState = { state: 'unsupported', current: app.getVersion() };
+    return;
+  }
+  if (!require('../package.json').domesticUpdates) {
+    updateState = { state: 'not-configured', current: app.getVersion() };
+    return;
+  }
+
+  autoUpdater = require('electron-updater').autoUpdater;
+  const supportsSystem = autoUpdater.isUpdateSupported;
+  autoUpdater.isUpdateSupported = info => !require('semver').prerelease(info.version) && supportsSystem(info);
+  autoUpdater.disableWebInstaller = true;
+  autoUpdater.autoDownload = false;
+  autoUpdater.autoInstallOnAppQuit = true;
+  autoUpdater.on('update-available', info => publishUpdateState('available', { ...updateInfoDetails(info), error: '', progress: null }));
+  autoUpdater.on('update-not-available', () => publishUpdateState('current', { version: '', error: '', progress: null }));
+  autoUpdater.on('download-progress', progress => publishUpdateState('downloading', {
+    progress: {
+      percent: Math.max(0, Math.min(100, progress.percent ?? 0)),
+      transferred: progress.transferred ?? 0,
+      total: progress.total ?? 0,
+      bytesPerSecond: progress.bytesPerSecond ?? 0,
+    },
+  }));
+  autoUpdater.on('update-downloaded', info => publishUpdateState('downloaded', {
+    ...updateInfoDetails(info), error: '', progress: { percent: 100 },
+  }));
+  autoUpdater.on('error', () => {
+    if (updateState.state === 'installing') {
+      publishUpdateState('downloaded', { error: '安装程序启动失败，请重试或使用备用下载页。' });
+    }
+  });
+}
+
+function checkForAppUpdate() {
+  if (installed && mac) {
+    return latestRelease(app.getVersion()).then(result => ({ state: result.state === 'available' ? 'manual' : result.state,
+      current: result.current, version: result.state === 'available' ? result.tag : '' }));
+  }
+  if (!autoUpdater) return Promise.resolve({ ...updateState });
+  if (['downloading', 'downloaded', 'installing'].includes(updateState.state)) return Promise.resolve({ ...updateState });
+  if (updateCheckPromise) return updateCheckPromise;
+
+  publishUpdateState('checking', { error: '', progress: null });
+  updateCheckPromise = autoUpdater.checkForUpdates()
+    .then(() => ({ ...updateState }))
+    .catch(() => publishUpdateState(updateState.version ? 'available' : 'error', { error: '更新检查失败，请检查网络或稍后重试。' }))
+    .finally(() => { updateCheckPromise = undefined; });
+  return updateCheckPromise;
+}
+
+function downloadAppUpdate() {
+  if (!autoUpdater) throw new Error('当前安装包尚未配置自动更新。');
+  if (updateState.state === 'downloading') return { ...updateState };
+  if (updateState.state !== 'available') throw new Error('当前没有可下载的更新。');
+
+  publishUpdateState('downloading', { error: '', progress: { percent: 0 } });
+  autoUpdater.downloadUpdate()
+    .catch(() => publishUpdateState('available', { error: '更新包下载或校验失败，请重试下载。', progress: null }));
+  return { ...updateState };
+}
+
+function installAppUpdate({ unsavedChanges = false } = {}) {
+  if (updateState.state !== 'downloaded') throw new Error('更新包尚未下载完成。');
+  if (unsavedChanges) throw new Error('请先保存或取消当前图层修改。');
+  if (activeTasks.size || switching || installation || login || managingProjects || projectFolderChanging || projectWrites.size) {
+    throw new Error('请等待绘制或文件操作完成后再安装更新。');
+  }
+
+  publishUpdateState('installing', { error: '' });
+  autoUpdater.quitAndInstall(true, true);
+  return true;
 }
 
 function decodeImage(base64, mime) {
@@ -1173,6 +1699,7 @@ else {
     config = path.join(home, 'settings.json');
     await fs.mkdir(runtime, { recursive: true });
     settings = await fs.readFile(config, 'utf8').then(JSON.parse).catch(() => ({}));
+    initializeAutoUpdater();
     projects = new Projects(settings.projectsFolder || path.join(home, 'projects'), resources, decodeImage);
     motions = new MotionProjects(projects);
     register('status', async () => ({ ...await status(), automaticInstall: process.platform === 'win32', canPickCli: process.platform === 'darwin' }));
@@ -1183,7 +1710,9 @@ else {
       if (image.isEmpty()) throw new Error('二维码图片已损坏。');
       return 'data:image/png;base64,' + bytes.toString('base64');
     });
-    register('update-check', () => latestRelease(app.getVersion()));
+    register('update-check', checkForAppUpdate);
+    register('update-download', downloadAppUpdate);
+    register('update-install', installAppUpdate);
     register('update-open', ({ tag }) => shell.openExternal(releaseUrl(tag)));
     register('update-open-github', () => shell.openExternal(releaseDownloadsUrl));
     register('update-open-feishu', () => shell.openExternal(feishuDownloadUrl));
@@ -1310,7 +1839,14 @@ else {
       return pasted?.data ? projects.importReferenceData(project, pasted.data, pasted.name) : projects.importReference(project, file);
     }));
     register('view', async ({ id, version }) => projects.view(await projects.get(id), version));
-    register('version-thumbnail', async ({ id, version }) => projects.thumbnail(await projects.get(id), version));
+    register('version-thumbnail', async ({ id, version, reference }) => {
+      const project = await projects.get(id);
+      if (version) return projects.thumbnail(project, version);
+      if (!reference || project.reference?.file !== reference) return null;
+      const src = projects.referencePath(project, project.reference);
+      const image = await nativeImage.createThumbnailFromPath(src, { width: 128, height: 128 });
+      return image.isEmpty() ? null : image.toDataURL();
+    });
     register('layer-preview', async ({ id, version, edits }) => projects.editArtwork(await projects.get(id), version, edits, false));
     register('layer-save', ({ id, version, edits }) => writeProject(id, async () => {
       const project = await projects.get(id);
@@ -1340,10 +1876,44 @@ else {
       if (destination.canceled || !destination.filePath) return false;
       const filename = path.basename(destination.filePath, path.extname(destination.filePath));
       const data = format === 'fla' ? exportFile.fla(filename) : exportFile.data;
-      await fs.writeFile(destination.filePath, data);
+      const target = destination.filePath.toLowerCase().endsWith('.svg') ? destination.filePath : destination.filePath + '.svg';
+      await fs.writeFile(target, data);
       return true;
     });
     register('finalize', ({ id, version }) => writeProject(id, async () => projects.setFinal(await projects.get(id), version)));
+    register('recovery-artwork', async ({ id }) => projects.recoveryArtwork(await projects.get(id)));
+    register('drawing-history', ({ id }) => projects.drawingHistory(id));
+    register('history-preview', async ({ id, group, hash }) => {
+      const { svg } = await projects.historyArtwork(id, group, hash);
+      return previewSvg(readSvg(svg)) ?? svg;
+    });
+    register('original-svg', async ({ id, version, svg, group, hash }) => {
+      const store = projects;
+      const project = await store.get(id);
+      let data;
+      let suffix;
+      if (group) {
+        const saved = await store.historyArtwork(id, group, hash);
+        data = Buffer.from(saved.svg);
+        suffix = saved.suffix;
+      } else if (svg !== undefined && version === undefined) {
+        if (typeof svg !== 'string') throw new Error('画布稿无效。');
+        readSvg(svg);
+        data = Buffer.from(svg);
+        suffix = '-画布稿';
+      } else {
+        data = await store.originalArtwork(project, version);
+        suffix = '-v' + project.versions.find(item => item.id === version).number;
+      }
+      const name = (project.name + suffix).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+      const destination = await dialog.showSaveDialog(window, {
+        title: '保存原始 SVG', defaultPath: path.join(store.folder, name + '.svg'),
+        filters: [{ name: '原始 SVG', extensions: ['svg'] }],
+      });
+      if (destination.canceled || !destination.filePath) return false;
+      await fs.writeFile(destination.filePath, data);
+      return true;
+    });
     register('export', async ({ id, version, layer, format = 'svg', fixedSize }) => {
       if (!['svg', 'animate-svg'].includes(format)) throw new Error('导出格式无效。');
       if (fixedSize !== undefined && typeof fixedSize !== 'boolean') throw new Error('固定画布尺寸设置无效。');
@@ -1352,6 +1922,13 @@ else {
       if (layer && (typeof layer !== 'string' || !/^[a-zA-Z0-9_][\w:.-]*$/.test(layer))) throw new Error('导出图层无效。');
       const safeName = project.name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
       const compatible = format === 'animate-svg';
+      const svg = (await store.originalArtwork(project, version)).toString('utf8');
+      let data;
+      try { data = store.exportArtwork(project, svg, layer, format, fixedSize); }
+      catch (error) {
+        if (error.reference) return { reference: error.reference, message: error.message };
+        throw error;
+      }
       const destination = await dialog.showSaveDialog(window, {
         defaultPath: path.join(store.folder, safeName + (layer ? '-' + layer.replace(/:/g, '-') : '')
           + (compatible ? '-animate.svg' : '.svg')),
@@ -1360,23 +1937,45 @@ else {
       if (destination.canceled || !destination.filePath) return false;
       const target = destination.filePath.toLowerCase().endsWith('.svg')
         ? destination.filePath : destination.filePath + '.svg';
-      await store.export(project, version, target, layer, format, fixedSize);
+      await fs.writeFile(target, data);
       return true;
     });
     register('run', args => run(args));
+    register('repair-export', async ({ id, version, model, effort, layer, format, fixedSize }) => {
+      if (!['svg', 'animate-svg'].includes(format) || typeof fixedSize !== 'boolean') throw new Error('导出设置无效。');
+      const project = await projects.get(id);
+      const svg = (await projects.originalArtwork(project, version)).toString('utf8');
+      try { projects.exportArtwork(project, svg, layer, format, fixedSize); }
+      catch (error) {
+        if (!error.reference) throw error;
+        return run({ id, version, model, effort, branch: version !== project.versions[0].id,
+          prompt: '修复 SVG 导出引用 #' + error.reference,
+          repair: { layer, format, fixedSize, reference: error.reference } });
+      }
+      throw new Error('该版本已通过所选格式的导出校验。');
+    });
     register('continue', ({ id }) => run({ id }, undefined, true));
     register('tasks', () => [...activeTasks.values()].filter(task => task.kind === 'drawing')
       .map(drawingState));
     register('stop', async ({ id }) => {
       const task = activeTasks.get(id);
-      if (!task || task.finishing) return;
+      if (!task || task.finishing || task.cancelled) return;
       task.cancelled = true;
+      const waiting = task.timer;
+      clearTimeout(waiting);
+      task.timer = null;
       task.renderController?.abort();
       task.closePreview?.();
-      task.closePreview = null;
-      if (task.timer) {
-        clearTimeout(task.timer);
-        task.timer = null;
+      if (task.kind === 'drawing' && task.retry) {
+        const retry = { ...task.retry, turn: task.turn ?? task.retry.turn,
+          reason: 'interrupted', autoResume: false, requiresContinuation: true, nextRetryAt: undefined };
+        task.pauseWrite = Promise.resolve(task.submissionWrite).then(() => projects.saveDrawingRetry(task.project, retry));
+        try {
+          await task.pauseWrite;
+          task.retry = retry;
+        } finally { task.pauseWrite = null; }
+      }
+      if (waiting) {
         await finish(task, 'interrupted', '', { uncertain: !!task.retry?.uncertain });
       } else if (task.turnRequested && task.turn) await interruptTask(task);
     });
@@ -1404,12 +2003,14 @@ else {
     });
     await window.loadFile(path.join(root, 'build', 'index.html'));
     if (!quitting) showWindow();
+    if (!quitting) restoreDrawings().catch(error => console.warn('recover-drawings', error.message));
   }).catch(error => { dialog.showErrorBox(productName, error.message); app.quit(); });
 }
 
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', () => { quitting = true; });
 app.on('will-quit', () => {
+  clearTimeout(restoreTimer);
   tray?.destroy();
   client?.stop();
 });

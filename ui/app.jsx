@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ArrowUp, Box, Check, CircleAlert, CircleHelp, ClipboardPaste, Clock3, Download, Film, Focus, FolderOpen, GitBranch, Github, History, ImagePlus, Layers3, Maximize, Minus, Moon, Mountain, Pencil, PersonStanding, Plus, QrCode, Save, Scan, Settings2, Smile, Sparkles, Square, Sun, Trash2, Undo2, Upload, X } from 'lucide-react';
+import { ArrowUp, Box, Check, CircleAlert, CircleHelp, ClipboardPaste, Clock3, Download, Film, Focus, FolderOpen, GitBranch, Github, History, ImagePlus, Layers3, Maximize, Minus, Moon, Mountain, PersonStanding, Plus, QrCode, Save, Scan, Settings2, Smile, Sparkles, Sun, Trash2, Undo2, Upload, X } from 'lucide-react';
+import { VersionHistory, DrawingTimeline, ConnectionFooter, versionGroups } from './drawing-history.jsx';
+import { ProjectCard } from './project-card.jsx';
 import { Settings, defaultModels } from './settings.jsx';
 import { ModelMenu } from './model-menu.jsx';
 import { MotionEditor } from './motion.jsx';
@@ -9,7 +11,7 @@ import { LayerRows } from './layer-panel.jsx';
 import { FinishedWorks, TrashDialog } from './finished-works.jsx';
 import { ExportDialog } from './export-dialog.jsx';
 import { LayerPicker } from './layer-picker.jsx';
-import { defaultEffort, effortLabels, modelEfforts } from '../desktop/reasoning.cjs';
+import { defaultEffort, modelEfforts } from '../desktop/reasoning.cjs';
 import './style.css';
 
 const api = window.workbench;
@@ -21,50 +23,64 @@ const types = {
 };
 const readableError = error => String(error.message || error).replace(/^Error invoking remote method '[^']+': Error: /, '');
 const limitZoom = value => Math.min(500, Math.max(25, value));
-const historyEffortLabels = { ...effortLabels, max: '最高', ultra: '极限' };
+
 
 function IconButton({ icon: Icon, label, ...props }) {
   return <button className="icon-btn" title={label} aria-label={label} {...props}><Icon size={16}/></button>;
 }
 
-function UpdateDialog({ close, onChecked }) {
-  const [result, setResult] = useState(null);
-  const [error, setError] = useState('');
-  useEffect(() => {
-    let active = true;
-    api['update-check']().then(next => {
-      if (!active) return;
-      setResult(next);
-      onChecked(next.state === 'available');
-    })
-      .catch(error => { if (active) setError(readableError(error)); });
-    return () => { active = false; };
-  }, []);
+function UpdateDialog({ close, status, check, download, install, canInstall }) {
+  const [actionError, setActionError] = useState('');
+  const invoke = async action => {
+    setActionError('');
+    try { await action(); }
+    catch (error) { setActionError(readableError(error)); }
+  };
+  const progress = Math.round(status.progress?.percent ?? 0);
 
   return <section className="modal" role="dialog" aria-modal="true" aria-labelledby="update-title"
     onKeyDown={event => { if (event.key === 'Escape') close(); }}>
-    <div className="modal-title"><h2 id="update-title">检查更新</h2><IconButton icon={X} label="关闭" autoFocus onClick={close}/></div>
-    <div aria-live="polite">
-      {result && <p className="muted">当前版本 {result.current}</p>}
-      {result?.state === 'available' && <p>有新版本 {result.tag}</p>}
-      {result?.state === 'current' && <p>当前版本已是最新。</p>}
-      {result?.state === 'unreleased' && <p>GitHub 暂无正式发布版本。</p>}
-      {!result && !error && <p className="muted">正在检查 GitHub…</p>}
-      {error && <p className="error-text" role="alert">{error}</p>}
+    <div className="modal-title"><h2 id="update-title">软件更新</h2><IconButton icon={X} label="关闭" autoFocus onClick={close}/></div>
+    <div aria-live="polite" className="update-status">
+      {status.current && <p className="muted">当前版本 {status.current}</p>}
+      {status.state === 'idle' && <p className="muted">尚未检查更新。</p>}
+      {status.state === 'checking' && <p className="muted">正在检查更新…</p>}
+      {['available', 'manual'].includes(status.state) && <p>发现新版本 {status.version}</p>}
+      {status.state === 'unreleased' && <p>暂无正式发布版本。</p>}
+      {status.state === 'current' && <p>当前版本已是最新。</p>}
+      {status.state === 'downloading' && <>
+        <p>正在下载新版本 {status.version}</p>
+        <div className="update-progress"><progress max="100" value={progress}/><span>{progress}%</span></div>
+      </>}
+      {status.state === 'downloaded' && <p>版本 {status.version} 已下载。可立即重启，或在下次退出软件时安装。</p>}
+      {status.state === 'installing' && <p>正在启动安装程序…</p>}
+      {status.state === 'unsupported' && <p className="muted">应用内更新目前仅支持 Windows 正式安装版。</p>}
+      {status.state === 'not-configured' && <p className="muted">当前安装包尚未配置应用内更新服务。</p>}
+      {status.error && <p className="error-text" role="alert">{status.error}</p>}
+      {actionError && <p className="error-text" role="alert">{actionError}</p>}
+      {status.state === 'downloaded' && !canInstall && <p className="muted">请先结束绘制、文件操作并保存图层修改。</p>}
     </div>
-    <div className="update-downloads">
-      <span className="muted">选择下载方式</span>
-      <div className="update-source-links">
-        <button className="button" type="button" onClick={() => api['update-open-github']()
-          .catch(error => setError(readableError(error)))}><Github size={15}/>GitHub 下载</button>
-        <button className="button" type="button" onClick={() => api['update-open-feishu']()
-          .catch(error => setError(readableError(error)))}><Download size={15}/>飞书下载</button>
-      </div>
+    <div className="update-actions">
+      {api.platform === 'darwin' && <button className="button" type="button"
+        onClick={() => invoke(() => api['update-open-github']())}>GitHub 下载</button>}
+      {status.state === 'available' && <button className="button primary" type="button" onClick={() => invoke(download)}>
+        <Download size={15}/>下载更新
+      </button>}
+      {status.state === 'downloaded' && <>
+        <button className="button primary" type="button" disabled={!canInstall} onClick={() => invoke(install)}>立即重启并更新</button>
+        <button className="button" type="button" onClick={close}>稍后</button>
+      </>}
+      {['idle', 'current', 'error', 'unsupported', 'not-configured'].includes(status.state) &&
+        <button className="button" type="button" disabled={status.state === 'unsupported' || status.state === 'not-configured'}
+          onClick={() => invoke(check)}>重新检查</button>}
+      <button className="button" type="button" onClick={() => invoke(() => api['update-open-feishu']())}>
+        <Download size={15}/>飞书下载页
+      </button>
     </div>
   </section>;
 }
 
-function Artboard({ view, mode, zoom, changeZoom, hidden, selected, solo, resetKey, choose, drop, canImport, busy, loadingResult, resultError, showDraft, drawingPreview, draftKey, picking, pickLayer }) {
+function Artboard({ view, mode, zoom, changeZoom, hidden, selected, solo, resetKey, choose, drop, canImport, busy, loadingResult, resultError, showDraft, drawingPreview, draftKey, historyLabel, picking, pickLayer }) {
   const [offset, setOffset] = useState([0, 0]);
   const [dragging, setDragging] = useState(false);
   const [panning, setPanning] = useState(false);
@@ -144,7 +160,10 @@ function Artboard({ view, mode, zoom, changeZoom, hidden, selected, solo, resetK
     const image = new Image();
     try { image.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(drawingPreview); }
     catch { return; }
-    image.decode().then(() => { if (current) setDecodedDraft({ key: draftKey, src: image.src }); }).catch(() => {});
+    image.decode().then(() => {
+      if (!current) return;
+      setDecodedDraft({ key: draftKey, src: image.src });
+    }).catch(() => {});
     return () => { current = false; };
   }, [drawingPreview, draftKey]);
   const draft = decodedDraft?.key === draftKey ? decodedDraft?.src : null;
@@ -189,7 +208,7 @@ function Artboard({ view, mode, zoom, changeZoom, hidden, selected, solo, resetK
     onPointerUp={endPan} onPointerCancel={endPan} onLostPointerCapture={endPan}>
     {panes.map(([pane, label, src]) => <div className="canvas-pane" key={pane}>
       {(mode === 'compare' || pane === 'artwork' && showDraft && src) && <span className="canvas-label">
-        {pane === 'artwork' && showDraft && src && busy ? '绘制中 · 草稿' : label}
+        {pane === 'artwork' && historyLabel ? historyLabel : pane === 'artwork' && showDraft && src && busy ? '绘制中 · 草稿' : pane === 'artwork' && showDraft ? '中断草稿' : label}
       </span>}
       {src && label !== '参考图' && src === failedPreview
         ? <div className="canvas-empty" role="alert"><CircleAlert size={24}/><strong>{label}预览加载失败</strong></div>
@@ -249,54 +268,17 @@ function DrawingTime({ elapsedMs, label = '绘制用时' }) {
   return elapsedMs == null ? null : <span className="drawing-time" role="timer" aria-label={label}><Clock3 size={13}/>{formatElapsed(elapsedMs)}</span>;
 }
 
-const drawingPhases = [
-  ['connecting', '连接绘制会话'],
-  ['reconnecting', '重新连接'],
-  ['retrying', '等待自动重试'],
-  ['drawing', '绘制主要轮廓'],
-  ['drafting', '完善草稿'],
-  ['rendering', '生成对照截图'],
-  ['reviewing', '对照复核'],
-  ['checkingRevision', '修订稿截图'],
-  ['verifying', '修订稿复验'],
-  ['validating', '校验并保存'],
-];
-const phaseStatus = { connecting: '连接中', drawing: '正在绘制主要轮廓', drafting: '草稿已出 · 正在完善',
-  rendering: '正在生成对照截图', checkingRevision: '正在截图复验修订稿', reconnecting: '正在重新连接',
-  retrying: '等待自动重试', reviewing: 'Codex 正在对照复核', verifying: 'Codex 正在复验修订稿',
-  validating: '校验并保存' };
-
-const timingLabels = { connecting: '连接和准备', drawing: '绘制轮廓', drafting: '完善草稿',
-  rendering: '生成对照截图', checkingRevision: '修订稿截图', reviewing: '对照复核', verifying: '修订稿复验',
-  reconnecting: '重新连接', retrying: '重试等待', validating: '校验并保存' };
-const extraPhases = new Set(['reconnecting', 'retrying', 'checkingRevision', 'verifying']);
-
-function DrawingLog({ task, review, canStop, stop }) {
-  const { phase, phaseStartedAt, phaseMs = {}, startedAt, retries } = task;
+function DrawingLog({ task, reference }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 250);
+    const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
-  return <section className="drawing-log" aria-label="绘制进度">
-    <header className="drawing-log-header">
-      <h2>绘制中{retries > 0 && <small>重试 {retries}/2</small>}</h2>
-      <DrawingTime elapsedMs={now - startedAt} label="绘制总耗时"/>
-      <button className="button" disabled={!canStop} onClick={stop} aria-label="停止生成"><Square size={12}/>停止</button>
+  return <section className="drawing-log" aria-label="绘制记录">
+    <header className="drawing-log-header"><h2>绘制记录{task.history && <small>V{task.history.number}</small>}</h2>
+      <DrawingTime elapsedMs={now - task.startedAt} label="绘制总耗时"/>
     </header>
-    <ol>{drawingPhases.map(([id, label]) => {
-      const current = id === phase;
-      const completed = Number.isFinite(phaseMs[id]);
-      if (!current && !completed && (extraPhases.has(id) || id === 'reviewing' && !review)) return null;
-      const elapsed = (phaseMs[id] ?? 0) + (current ? Math.max(0, now - phaseStartedAt) : 0);
-      const time = !current && !completed ? '—' : completed && !current && elapsed < 1000 ? '不到 1 秒' : formatElapsed(elapsed);
-      return <li key={id} aria-current={current ? 'step' : undefined}>
-        {current ? <span className="drawing-spinner" aria-hidden="true"/> : completed ? <Check size={14} aria-label="已完成"/> : <i aria-hidden="true"/>}
-        <span className="drawing-step-label">{label}</span>
-        <span className="drawing-step-time" aria-label={current ? '当前阶段用时' : '阶段用时'}>{time}</span>
-      </li>;
-    })}</ol>
+    <DrawingTimeline group={task.history} task={task} reference={reference}/>
   </section>;
 }
 
@@ -346,6 +328,14 @@ function App() {
   const [exporting, setExporting] = useState(false);
   const [exportLayer, setExportLayer] = useState();
   const [exportError, setExportError] = useState('');
+  const [exportRepair, setExportRepair] = useState(null);
+  const [histories, setHistories] = useState({});
+  const [pinned, setPinned] = useState(null);
+  const selectedStep = useRef(null);
+  function pin(step) { selectedStep.current = step; setPinned(step); }
+  const [savingOriginal, setSavingOriginal] = useState(false);
+  const [draftVisible, setDraftVisible] = useState(true);
+  const [recoveredDraft, setRecoveredDraft] = useState(null);
   const [selected, setSelected] = useState('');
   const [hidden, setHidden] = useState([]);
   const [expanded, setExpanded] = useState(() => new Set());
@@ -361,13 +351,15 @@ function App() {
   const [trashError, setTrashError] = useState(null);
   const [picking, setPicking] = useState(false);
   const task = drawings[projectId];
-  const { phase: drawingPhase, elapsedMs, retries, label: drawingStatus, error: draftError } = task ?? {};
+  const { phase: drawingPhase, elapsedMs } = task ?? {};
   const busy = !!drawingPhase;
   const pendingResult = !!version && task?.completedVersion === version && loadedVersion !== version;
   const resultError = !busy && !!version && failedVersion === version;
-  const showDraft = busy || !!task?.preview && (!version || pendingResult);
-  const hasArtwork = !!version || busy || !!task?.preview;
-  const showReviewPhase = !!view.reference || ['reviewing', 'verifying', 'checkingRevision'].includes(drawingPhase);
+  const savedDraft = recoveredDraft?.id === projectId ? recoveredDraft.artwork : null;
+  const draftFrame = task?.preview ?? savedDraft?.preview;
+  const draftKey = task?.runId ?? projectId;
+  const showDraft = !!pinned || busy || !!draftFrame && (pendingResult || !task?.completedVersion && draftVisible);
+  const hasArtwork = !!version || busy || !!draftFrame || !!pinned;
   const activeCount = Object.values(drawings).filter(item => item.phase).length;
   const atCapacity = activeCount >= 5;
   const recovery = task?.retry ?? project?.drawingRetry;
@@ -375,12 +367,15 @@ function App() {
   const selectedProject = useRef('');
   const [theme, setTheme] = useState(() => localStorage.getItem('inkframe.theme') === 'dark' ? 'dark' : 'light');
   const [modal, setModal] = useState('');
-  const [updateAvailable, setUpdateAvailable] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState({ state: 'idle' });
+  const promptedVersion = useRef('');
+  const updateAvailable = !!updateStatus.version;
   const [motionOpen, setMotionOpen] = useState(false);
   const [motionProject, setMotionProject] = useState('');
   const [settingsTab, setSettingsTab] = useState('connection');
   const [type, setType] = useState('expression');
   const [name, setName] = useState('');
+  const [actionProject, setActionProject] = useState(null);
   const [renaming, setRenaming] = useState(null);
   const [notice, setNotice] = useState(null);
   const [pending, setPending] = useState(false);
@@ -394,11 +389,15 @@ function App() {
   const historical = !!activeVersion && project.versions[0].id !== version;
   const previewOnly = historical && branchBase !== version;
   const isFinal = !!version && project?.finalVersion === version;
-  const versionNumbers = new Map(project?.versions.map(item => [item.id, item.number]));
+  const groups = versionGroups(project?.versions ?? [], histories[projectId] ?? [], busy ? task.history : null, recovery, savedDraft);
+  const pendingGroup = groups.find(group => group.id === (task?.history?.id ?? recovery?.historyId)) ??
+    groups.find(group => group.id === 'recovery');
+  const inspectedGroup = groups.find(group => group.id === pinned?.group) ??
+    (recovery && draftVisible ? pendingGroup : groups.find(group => group.version?.id === version));
   const focused = view.layers?.find(layer => layer.id === selected);
   const layerLocked = !!layerDraft || editingLayers;
   const canStop = busy && drawingPhase !== 'validating';
-  const canEditLayers = !!activeVersion && !historical && !!savedView.svg && !busy && !mustContinue && !editingLayers && !importing && !managing && !finalizing && !exporting;
+  const canEditLayers = !pinned && !!activeVersion && !historical && !!savedView.svg && !busy && !mustContinue && !editingLayers && !importing && !managing && !finalizing && !exporting;
   const notify = (message, error = false) => setNotice({ message, error });
   const connectionId = status.provider?.id ?? 'local';
   const preference = preferences[connectionId];
@@ -412,7 +411,7 @@ function App() {
   const effort = model && (efforts.includes(savedEffort)
     ? savedEffort : efforts.includes(defaultEffort) ? defaultEffort : '');
   const canPick = !!view.svg && mode !== 'reference' && !showDraft && !busy && !pendingResult;
-  const canImport = !!project && !busy && !mustContinue && !importing && !finalizing && !historical && !layerLocked && !managing;
+  const canImport = !pinned && !!project && !busy && !mustContinue && !importing && !finalizing && !historical && !layerLocked && !managing;
   const openSettings = (page = 'connection') => { setSettingsTab(page); setModal('settings'); };
 
   function updatePreference(patch) {
@@ -423,14 +422,17 @@ function App() {
     selectedProject.current = next?.id ?? '';
     setProjectId(selectedProject.current);
     showVersion(next?.versions[0]?.id ?? '');
-    if (drawings[next?.id]?.phase) {
+    setDraftVisible(true);
+    if (drawings[next?.id]?.phase || next?.drawingRetry) {
       setMode('result');
       if (next.versions.length) setTab('activity');
     }
     setZoom(100);
   }
   function showVersion(id) {
+    pin(null);
     setPicking(false);
+    setDraftVisible(false);
     setVersion(id);
     setMode(id ? 'result' : 'reference');
     setResetKey(key => key + 1);
@@ -440,7 +442,8 @@ function App() {
     setTab('layers');
   }
   function saveProject(next) {
-    setItems(previous => [next, ...previous.filter(item => item.id !== next.id)]);
+    setItems(previous => [...previous.filter(item => item.id !== next.id), next]
+      .sort((a, b) => b.created.localeCompare(a.created) || a.id.localeCompare(b.id)));
   }
   async function refresh() {
     const id = ++refreshId.current;
@@ -464,19 +467,21 @@ function App() {
   }
 
   useEffect(() => {
-    let active = true;
-    const checkForUpdate = () => {
-      api['update-check']().then(result => {
-        if (active) setUpdateAvailable(result.state === 'available');
-      }).catch(() => {});
-    };
+    const checkForUpdate = () => api['update-check']().then(setUpdateStatus)
+      .catch(error => setUpdateStatus(previous => ({ ...previous, state: 'error', error: readableError(error) })));
     checkForUpdate();
     const timer = setInterval(checkForUpdate, 6 * 60 * 60 * 1000);
     return () => {
-      active = false;
       clearInterval(timer);
     };
   }, []);
+
+  useEffect(() => {
+    if (updateStatus.state !== 'available' || promptedVersion.current === updateStatus.version || motionOpen) return;
+    if (modal && modal !== 'updates') return;
+    promptedVersion.current = updateStatus.version;
+    setModal('updates');
+  }, [updateStatus, modal, motionOpen]);
 
   useEffect(() => {
     api['project-folder']().then(setProjectFolder).catch(error => notify(readableError(error), true));
@@ -494,15 +499,21 @@ function App() {
     const taskEvents = new Set();
     const sounded = new Set();
     const unsubscribe = api.events(event => {
+      if (event.kind === 'update-status') setUpdateStatus(event);
       if (event.kind === 'connection') refresh();
       if (event.kind === 'notice') notify(event.message, event.error);
       if (event.kind === 'drawing-phase') {
         taskEvents.add(event.id);
         setDrawings(previous => ({ ...previous, [event.id]: event }));
       }
+      if (event.kind === 'drawing-history') {
+        setHistories(previous => ({ ...previous, [event.id]: [...(previous[event.id] ?? []).filter(group => group.id !== event.history.id), event.history] }));
+        setDrawings(previous => previous[event.id]?.runId === event.runId && previous[event.id].phase
+          ? { ...previous, [event.id]: { ...previous[event.id], history: event.history, savingStep: event.savingStep, historyError: event.historyError } } : previous);
+      }
       if (event.kind === 'drawing-preview') {
         setDrawings(previous => previous[event.id]?.phase && previous[event.id].runId === event.runId
-          ? { ...previous, [event.id]: { ...previous[event.id], preview: event.preview } } : previous);
+          ? { ...previous, [event.id]: { ...previous[event.id], preview: event.preview, previewSource: event.previewSource } } : previous);
       }
       if (event.kind === 'download') {
         const progress = event.total ? Math.min(100, Math.floor(100 * event.bytes / event.total)) + '%'
@@ -515,10 +526,9 @@ function App() {
         const complete = event.status === 'completed';
         const stopped = event.status === 'interrupted';
         const completedVersion = complete ? event.project?.versions[0]?.id : undefined;
-        const label = complete ? (event.project?.versions[0]?.review?.status === 'needs_work' ? '已保存待精修稿' : '已保存新版本') : stopped ? '任务已停止'
-          : event.retry?.reason === 'quota' ? '额度或余额不足' : '绘制失败';
         setDrawings(previous => ({ ...previous, [event.id]: { runId: event.runId, elapsedMs: event.elapsedMs, retries: event.retries,
-          label, retry: event.retry, completedVersion, preview: previous[event.id]?.preview,
+          retry: event.retry, completedVersion, preview: previous[event.id]?.preview,
+          previewSource: previous[event.id]?.previewSource,
           error: complete || stopped || event.retry?.reason === 'quota' ? '' : event.message || '绘制失败' } }));
         if (completedVersion && !sounded.has(completedVersion)) {
           sounded.add(completedVersion);
@@ -526,13 +536,17 @@ function App() {
         }
         if (selectedProject.current === event.id) {
           if (completedVersion) {
+            setDraftVisible(false);
             setVersion(completedVersion);
             setBranchBase('');
             setPrompt('');
-            setTab('layers');
+            setTab('activity');
           }
-          if (!complete) setTab('activity');
-          notify(label, !complete && !stopped);
+          if (!complete) {
+            setDraftVisible(true);
+            setTab('activity');
+          }
+          if (complete) notify(event.project?.versions[0]?.review?.status === 'needs_work' ? '已保存待精修稿' : '已保存新版本');
         }
       }
     });
@@ -566,6 +580,26 @@ function App() {
       });
     return () => { current = false; };
   }, [projectId, version, project?.reference?.file, projectFolder]);
+  useEffect(() => {
+    if (!projectId) return;
+    let current = true;
+    api['drawing-history']({ id: projectId }).then(groups => {
+      if (current) setHistories(previous => ({ ...previous, [projectId]: groups }));
+    }).catch(error => { if (current) notify(readableError(error), true); });
+    return () => { current = false; };
+  }, [projectId, projectFolder, task?.completedVersion, task?.runId]);
+  useEffect(() => {
+    setRecoveredDraft(null);
+    if (!projectId || !recovery) return;
+    let current = true;
+    api['recovery-artwork']({ id: projectId }).then(artwork => {
+      if (current && artwork) {
+        setRecoveredDraft({ id: projectId, artwork });
+        if (!version) setMode(previous => previous === 'reference' ? 'result' : previous);
+      }
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [projectId, projectFolder, recovery?.visible, recovery?.candidate, recovery?.work, !!recovery]);
   useEffect(() => { localStorage.setItem('inkframe.modelPreferences', JSON.stringify(preferences)); }, [preferences]);
   useEffect(() => {
     if (!canPick || modal || motionOpen) setPicking(false);
@@ -760,18 +794,54 @@ function App() {
     if (files.length === 1) importReference(files[0]);
     else notify('每个项目可导入一张参考图。', true);
   }
+  async function selectStep(group, step) {
+    if (step.version && !busy) { showVersion(step.version); return; }
+    const selection = { group: group.id, key: step.version || step.hash || 'recovery', label: 'V' + group.number + ' · ' + step.label };
+    pin(selection);
+    setMode('result');
+    setTab('activity');
+    try {
+      const preview = step.legacy ? savedDraft.preview : step.version
+        ? await api.view({ id: projectId, version: step.version }).then(data => data.preview ?? data.svg)
+        : await api['history-preview']({ id: projectId, group: group.id, hash: step.hash });
+      if (selectedStep.current === selection) pin({ ...selection, preview });
+    } catch (error) {
+      if (selectedStep.current === selection) { pin(null); notify(readableError(error), true); }
+    }
+  }
+  function returnToCanvas() {
+    showVersion(project?.versions[0]?.id ?? '');
+    setDraftVisible(true);
+    setMode('result');
+    setTab('activity');
+  }
+  async function saveOriginal(versionId, svg, archive) {
+    if (!project || savingOriginal) return;
+    setSavingOriginal(true);
+    try {
+      const saved = await api['original-svg'](archive ? { id: projectId, ...archive } : svg === undefined
+        ? { id: project.id, version: versionId } : { id: project.id, svg });
+      if (saved) notify('已保存原始 SVG');
+    } catch (error) { notify(readableError(error), true); }
+    finally { setSavingOriginal(false); }
+  }
   function openExport(layer) {
     setExportLayer(layer);
     setExportError('');
+    setExportRepair(null);
     setModal('export');
   }
   async function exportVersion(format, fixedSize) {
     if (layerLocked || exporting) return;
     setExportError('');
+    setExportRepair(null);
     setExporting(true);
     try {
       const saved = await api.export({ id: project.id, version, layer: exportLayer, format, fixedSize });
-      if (saved) {
+      if (saved?.reference) {
+        setExportError(saved.message);
+        setExportRepair({ layer: exportLayer, format, fixedSize });
+      } else if (saved) {
         setModal('');
         notify(format === 'animate-svg' ? 'Animate 兼容 SVG 已导出' : 'SVG 已导出');
       }
@@ -781,6 +851,21 @@ function App() {
       setExporting(false);
     }
   }
+  async function repairExport() {
+    if (!exportRepair || busy || exporting || atCapacity || mustContinue) return;
+    if (!status.authenticated || !model || !effort) {
+      setExportError('请先配置 Codex 并选择模型和推理程度。');
+      return;
+    }
+    setExporting(true);
+    try {
+      await api['repair-export']({ id: project.id, version, model, effort, ...exportRepair });
+      setModal('');
+      setTab('activity');
+      setMode('result');
+    } catch (error) { setExportError(readableError(error)); }
+    finally { setExporting(false); }
+  }
   async function send(continuing = false) {
     if (!project || busy || atCapacity || importing || pending || finalizing || layerLocked || managing) return;
     if (!continuing) {
@@ -788,7 +873,9 @@ function App() {
       if (!status.authenticated || !model) { openSettings(status.authenticated ? 'models' : 'connection'); return; }
       if (!effort) { notify('请为当前模型选择推理程度，或切换模型。', true); return; }
     }
+    pin(null);
     setTab('activity');
+    setDraftVisible(true);
     setMode(previous => previous === 'compare' ? previous : 'result');
     try {
       if (continuing) await api.continue({ id: project.id });
@@ -841,12 +928,10 @@ function App() {
   const ProjectIcon = project ? types[project.type][1] : Smile;
   const validInput = !!project && !busy && !mustContinue && !atCapacity && !previewOnly && !layerLocked && (version ? !!prompt.trim() : !!project.reference);
   const startLabel = refreshing || pending ? '正在检测 Codex' : !status.authenticated ? '设置 Codex' : !model ? '选择绘制模型' : '开始绘制';
-  const timer = <DrawingTime elapsedMs={elapsedMs ?? activeVersion?.elapsedMs}/>;
+  const timer = <DrawingTime elapsedMs={inspectedGroup?.version?.elapsedMs ?? recovery?.elapsedMs ?? elapsedMs}/>;
   const stop = () => attempt(() => api.stop({ id: projectId }));
-  const recover = !busy && recovery && <div className="resume-error">
-    {recovery.message !== draftError && recovery.message !== drawingStatus && <p className="error-text" role="status">{recovery.message}</p>}
-    <button className="button" disabled={atCapacity || pending || layerLocked || importing || finalizing || managing} onClick={() => send(true)}>继续</button>
-  </div>;
+  const resumeHint = recovery && !draftFrame && !recovery.candidate && !recovery.visible && !recovery.uncertain && !recovery.work && !version
+    ? '尚无可用草稿，继续后将从参考图绘制。' : '';
   return <div className="app">
     <header className="titlebar" inert={motionOpen || !!modal}>
       <div className="brand"><img className="brand-mark" src="icon.png" alt="" draggable={false}/><b>闪帧Ai画师</b></div>
@@ -864,7 +949,10 @@ function App() {
         <IconButton icon={Github} label="打开 GitHub 仓库" onClick={() => attempt(api.github)}/>
         <button className={'icon-btn update-trigger' + (updateAvailable ? ' has-update' : '')}
           title={updateAvailable ? '发现新版本' : '检查更新'} aria-label={updateAvailable ? '发现新版本，检查更新' : '检查更新'}
-          onClick={() => setModal('updates')}>
+          onClick={() => {
+            setModal('updates');
+            if (['current', 'idle', 'error'].includes(updateStatus.state)) attempt(() => api['update-check']().then(setUpdateStatus));
+          }}>
           <Upload size={16} aria-hidden="true"/>
           {updateAvailable && <span className="update-dot" aria-hidden="true"/>}
         </button>
@@ -875,55 +963,52 @@ function App() {
 
     <div className="workspace" inert={motionOpen || !!modal}>
       <aside className="sidebar">
-        <div className="section-title"><span>项目{activeCount > 0 && <small className="project-drawing-count">绘制 {activeCount}/5</small>}</span><IconButton icon={Plus} label="新建项目" disabled={importing || managing || layerLocked || finalizing} onClick={() => { setName(''); setModal('new'); }}/></div>
+        <div className="section-title project-library-title"><span>项目 <small>{items.length}</small></span>
+          {activeCount > 0 && <small className="project-drawing-count">绘制 {activeCount}/5</small>}
+          <IconButton icon={Plus} label="新建项目" disabled={importing || managing || layerLocked || finalizing} onClick={() => { setName(''); setModal('new'); }}/></div>
         <div className="project-list">{items.map(item => {
-          const itemPhase = drawings[item.id]?.phase;
-          return <div key={item.id} className={'project-row ' + item.type + ' ' + (item.id === projectId ? 'active' : '')}>
-            {renaming?.id === item.id ? <form className="project-rename" onSubmit={renameProject}>
-                <input aria-label="项目名称" autoFocus maxLength={60} value={renaming.name} disabled={managing}
-                onFocus={event => event.target.select()} onChange={event => setRenaming({ id: item.id, name: event.target.value })}
-                onKeyDown={event => { if (event.key === 'Escape' && !managing) setRenaming(null); }}/>
-              <IconButton icon={Check} label="保存名称" type="submit" disabled={managing || !!itemPhase || importing || finalizing || layerLocked || !renaming.name.trim()}/>
-              <IconButton icon={X} label="取消改名" type="button" disabled={managing} onClick={() => setRenaming(null)}/>
-            </form> : <>
-              <button className="project" aria-current={item.id === projectId ? 'true' : undefined}
-                title={item.name} onClick={() => { setRenaming(null); if (item.id !== projectId) showProject(item); }} disabled={importing || managing || layerLocked || finalizing || motionOpen}>
-                <img className="project-icon" src={types[item.type][2]} alt="" aria-hidden="true" draggable="false"/>
-                <span className="project-copy"><span className="project-name">{item.name}</span><small>{itemPhase ? phaseStatus[itemPhase] : types[item.type][0] + (item.demo ? ' · 示例' : '')}</small></span>
-              </button>
-              <IconButton icon={Pencil} label={'重命名 ' + item.name} disabled={!!itemPhase || importing || finalizing || managing || layerLocked}
-                onClick={() => setRenaming({ id: item.id, name: item.name })}/>
-              <IconButton icon={Trash2} label={'移除项目 ' + item.name} disabled={!!itemPhase || importing || finalizing || managing || layerLocked} onClick={() => removeProject(item)}/>
-            </>}
-          </div>;
+          const phase = drawings[item.id]?.phase;
+          const disabled = importing || managing || layerLocked || finalizing || motionOpen;
+          if (renaming?.id === item.id) return <form key={item.id} className="project-rename" onSubmit={renameProject}>
+            <input aria-label="项目名称" autoFocus maxLength={60} value={renaming.name} disabled={managing}
+              onFocus={event => event.target.select()} onChange={event => setRenaming({ id: item.id, name: event.target.value })}
+              onKeyDown={event => { if (event.key === 'Escape' && !managing) setRenaming(null); }}/>
+            <IconButton icon={Check} label="保存名称" type="submit" disabled={disabled || !!phase || !renaming.name.trim()}/>
+            <IconButton icon={X} label="取消改名" type="button" disabled={managing} onClick={() => setRenaming(null)}/>
+          </form>;
+          return <ProjectCard key={item.id} item={item} phase={phase} selected={item.id === projectId}
+            category={types[item.type][0] + (item.demo ? ' · 示例' : '')} fallback={types[item.type][2]} disabled={disabled}
+            actionsOpen={actionProject === item.id && !disabled && !phase} toggleActions={open => setActionProject(open ? item.id : null)}
+            select={() => { setActionProject(null); setRenaming(null); if (item.id !== projectId) showProject(item); }}
+            rename={() => { setActionProject(null); setRenaming({ id: item.id, name: item.name }); }}
+            remove={() => { setActionProject(null); removeProject(item); }}/>;
         })}</div>
         <div className="section-title history-title"><span><History size={15}/>版本记录</span></div>
-        <div className="versions">{project?.versions.map(item => <button key={item.id} disabled={busy || finalizing || layerLocked} onClick={() => { if (version !== item.id) showVersion(item.id); else setMode('result'); }} className={version === item.id ? 'chosen' : ''}>
-          <span className="version-dot"/><span><b>v{item.number} · {item.label}{project.finalVersion === item.id && <em>定稿</em>}</b>
-            <small>{[item.parent && versionNumbers.has(item.parent) && '基于 v' + versionNumbers.get(item.parent),
-              item.model || new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric' }).format(new Date(item.date)),
-              historyEffortLabels[item.effort] && '推理 ' + historyEffortLabels[item.effort],
-              item.elapsedMs != null && formatElapsed(item.elapsedMs)].filter(Boolean).join(' · ')}</small></span>
-        </button>)}</div>
-        {!project?.versions.length && <span className="muted sidebar-empty">暂无版本</span>}
+        <VersionHistory key={projectId} groups={groups} activeId={busy && task.history?.id} finalId={project?.finalVersion}
+          pausedId={!!recovery && (recovery.historyId ?? 'recovery')}
+          selected={pinned ? pinned.group + '/' + pinned.key : !showDraft && activeVersion ? (activeVersion.historyId ?? version) + '/' + version : ''}
+          locked={finalizing || layerLocked} saving={savingOriginal} select={selectStep}
+          download={(group, step) => step.version ? saveOriginal(step.version) : step.legacy ? saveOriginal(undefined, savedDraft.svg)
+            : saveOriginal(undefined, undefined, { group: group.id, hash: step.hash })}/>
         <button className="sample-link" disabled={activeCount > 0 || importing || managing || layerLocked || finalizing} onClick={() => attempt(async () => { const demo = await api.demo(); saveProject(demo); showProject(demo); })}><CircleHelp size={15}/>打开示例</button>
       </aside>
 
       <main className="main-area">
         <div className="project-bar">
-          <div className="project-heading"><ProjectIcon size={19}/><h1>{project?.name || '工作台'}</h1>{activeVersion && <span className="version-tag">v{activeVersion.number}{isFinal && ' · 定稿'}</span>}</div>
+          <div className="project-heading"><ProjectIcon size={19}/><h1>{project?.name || '工作台'}</h1>{pinned ? <span className="version-tag">{pinned.label}</span> : activeVersion && <span className="version-tag">v{activeVersion.number}{isFinal && ' · 定稿'}</span>}</div>
           <div className="project-actions"><button className="button" onClick={choose} disabled={!canImport}><FolderOpen size={15}/>导入</button>
             <IconButton icon={ClipboardPaste} label="粘贴图片" disabled={!canImport} onClick={() => importReference(undefined, true)}/>
             {activeVersion && <button className={'button finalize-button' + (isFinal ? ' finalized' : '')}
-              aria-pressed={isFinal} title={isFinal ? '取消定稿标记' : undefined} disabled={busy || importing || finalizing || !view.svg || layerLocked}
+              aria-pressed={isFinal} title={isFinal ? '取消定稿标记' : undefined} disabled={!!pinned || busy || importing || finalizing || !view.svg || layerLocked}
               onClick={finalize}><Check size={16}/>{isFinal ? '已定稿' : '设为定稿'}</button>}
-            {project?.type === 'expression' && (isFinal || motionProject === projectId) && <button className="button motion-entry" disabled={busy || mustContinue || importing || finalizing || !view.svg || layerLocked} onClick={() => setMotionOpen(true)}><Film size={15}/>{isFinal ? '制作动态表情' : '动态表情'}</button>}
-            <button className="button primary" disabled={!activeVersion || !view.svg || busy || exporting || layerLocked} onClick={() => openExport()}><Download size={15}/>导出 SVG</button>
+            {project?.type === 'expression' && (isFinal || motionProject === projectId) && <button className="button motion-entry" disabled={!!pinned || busy || mustContinue || importing || finalizing || !view.svg || layerLocked} onClick={() => setMotionOpen(true)}><Film size={15}/>{isFinal ? '制作动态表情' : '动态表情'}</button>}
+            <button className="button primary" disabled={showDraft || !activeVersion || !view.svg || busy || exporting || layerLocked} onClick={() => openExport()}><Download size={15}/>导出 SVG</button>
           </div>
         </div>
         <div className="canvas-tools">
           <div className="segmented" aria-label="画布视图">{[['result', '成品'], ['reference', '参考图'], ['compare', '对照']].map(([value, label]) =>
             <button key={value} disabled={value !== 'reference' && !hasArtwork} aria-pressed={mode === value} onClick={() => setMode(value)}>{label}</button>)}</div>
+          {pinned && <button className="canvas-return" onClick={returnToCanvas}>回到{busy ? '实时' : '当前'}画布</button>}
           <div className="zoom"><IconButton icon={Scan} label="拾取图层" disabled={!canPick} aria-pressed={picking}
             onClick={() => setPicking(value => !value)}/>
             <IconButton icon={Minus} label="缩小" onClick={() => setZoom(limitZoom(zoom - 25))}/><span>{zoom}%</span><IconButton icon={Plus} label="放大" onClick={() => setZoom(limitZoom(zoom + 25))}/><IconButton icon={Maximize} label="重置画布" onClick={() => { setZoom(100); setResetKey(value => value + 1); }}/></div>
@@ -931,7 +1016,7 @@ function App() {
         <Artboard view={view} zoom={zoom} changeZoom={setZoom} mode={mode} hidden={hidden} selected={selected} solo={solo}
           resetKey={resetKey} choose={choose} drop={drop} canImport={canImport} busy={busy}
           loadingResult={pendingResult && !resultError} resultError={resultError} showDraft={showDraft}
-          drawingPreview={task?.preview} draftKey={task?.runId} picking={picking && canPick}
+          drawingPreview={pinned ? pinned.preview : draftFrame} draftKey={pinned ? pinned.group + pinned.key : draftKey} historyLabel={pinned?.label} picking={picking && canPick}
           pickLayer={key => {
             setTab('layers');
             setSelected(key);
@@ -959,21 +1044,18 @@ function App() {
       </main>
 
       <aside className="inspector">
-        {busy ? <DrawingLog task={task} review={showReviewPhase} canStop={canStop} stop={stop}/> : !version ? <div className="first-draft-panel"><div className="first-draft">
+        {busy ? <DrawingLog task={task} reference={project?.reference}/> : !version ? <div className="first-draft-panel"><div className="first-draft">
           <div className="draft-icon"><Sparkles size={22}/></div>
-          <div className="draft-heading"><h2>{task?.preview ? '绘制草稿' : '绘制首稿'}</h2>{timer}</div>
+          <div className="draft-heading"><h2>{pendingGroup || pinned ? '绘制记录' : draftFrame ? '绘制草稿' : '绘制首稿'}</h2>{timer}</div>
+          {(pendingGroup || pinned) && <DrawingTimeline group={inspectedGroup ?? pendingGroup} checkpoint={recovery} reference={project?.reference}/>}
           {project?.reference ? <>
             <p className="draft-reference" title={project.reference.name}><Check size={14}/>{project.reference.name}</p>
             {project.type === 'expression' && <p className="muted">绘制眉、眼、鼻、嘴，并添加可隐藏的满幅肤色底。</p>}
-            {!mustContinue && <button className="button primary draft-action" disabled={atCapacity || refreshing || pending || importing} onClick={() => send()}><Sparkles size={15}/>{startLabel}</button>}
+            {!mustContinue && <button className="button primary draft-action" disabled={atCapacity || refreshing || pending || importing} onClick={() => send()}><Sparkles size={15}/>{recovery ? '重新绘制' : startLabel}</button>}
           </> : <p className="muted">请先导入参考图</p>}
-          {!busy && draftError && <p className="error-text draft-error" role="status">{draftError}</p>}
-          {!busy && draftError && retries > 0 && <p className="muted">已自动重试 {retries} 次</p>}
-          {!busy && !draftError && drawingStatus && <p className="muted" role="status">{drawingStatus}</p>}
-          {recover}
         </div></div> : <>
         <div className="panel-tabs">
-          <button disabled={busy} onClick={() => setTab('layers')} aria-pressed={tab === 'layers'}><Layers3 size={15}/>图层{view.layers?.length > 0 && <span>{view.layers.length}</span>}</button>
+          <button disabled={busy || !!pinned} onClick={() => setTab('layers')} aria-pressed={tab === 'layers'}><Layers3 size={15}/>图层{view.layers?.length > 0 && <span>{view.layers.length}</span>}</button>
           <button onClick={() => setTab('activity')} aria-pressed={tab === 'activity'}><Sparkles size={14}/>绘制记录</button>{timer}
         </div>
         {layerDraft && <div className="layer-edit-bar">
@@ -999,21 +1081,14 @@ function App() {
             }}
             select={key => { setSelected(selected === key ? '' : key); setSolo(false); if (mode === 'reference') setMode('result'); }}/>}
         </div> : <div className="run-log">
-          <p role="status" className="muted">{drawingStatus || (activeVersion?.turn ? '已保存新版本' : '暂无绘制记录')}</p>
-          {!busy && draftError && <p className="error-text" role="alert">{draftError}</p>}
-          {!busy && draftError && retries > 0 && <p className="muted">已自动重试 {retries} 次</p>}
-          {!busy && activeVersion?.phaseMs && <dl className="drawing-timings" aria-label="各阶段用时">
-            {Object.entries(timingLabels).map(([id, label]) => Number.isFinite(activeVersion.phaseMs[id]) &&
-              <div key={id}><dt>{label}</dt><dd>{formatElapsed(activeVersion.phaseMs[id])}</dd></div>)}
-            {activeVersion.firstPreviewMs != null && <div><dt>首次出现草稿</dt><dd>{formatElapsed(activeVersion.firstPreviewMs)}</dd></div>}
-            {activeVersion.renderMs > 0 && <div><dt>绘制中本地截图累计</dt><dd>{(activeVersion.renderMs / 1000).toFixed(2)} 秒</dd></div>}
-          </dl>}
-          {!busy && activeVersion?.review && <section className="artwork-review" aria-label="视觉复核">
+          <DrawingTimeline group={inspectedGroup} checkpoint={inspectedGroup && inspectedGroup === pendingGroup ? recovery : null} reference={inspectedGroup?.version?.reference ?? project?.reference}/>
+          {!inspectedGroup && <p className="muted">暂无绘制记录</p>}
+          {!busy && inspectedGroup?.version?.id === activeVersion?.id && activeVersion?.review && <section className="artwork-review" aria-label="视觉复核">
             <p><b>{activeVersion.review.status === 'pass' ? 'Codex 已复核' : '待精修'}</b><br/>{activeVersion.review.notes}</p>
             {savedView.comparisonVersion === activeVersion.id && <img src={savedView.comparison} alt="最终稿与参考图对照"/>}
           </section>}
         </div>}
-        <div className="composer">
+        {!pinned && <div className="composer">
           <div className="compose-title"><Sparkles size={15}/><b>{previewOnly ? '历史版本预览' : historical || isFinal ? '基于 v' + activeVersion.number + ' 修改' : '绘制指令'}</b>
           </div>
           {focused && <div className="layer-focus"><span>修改范围 · {focused.label}</span>
@@ -1031,21 +1106,29 @@ function App() {
               <button className="send" onClick={() => send()} disabled={!validInput || pending || refreshing || finalizing} title="发送修改" aria-label="发送修改"><ArrowUp size={19}/></button>
             </div>
           </div>}
-          {recover}
-        </div>
+        </div>}
         </>}
+        <ConnectionFooter task={task} recovery={recovery} hasProject={!!project} hasVersion={!!version}
+          canStop={canStop} stop={stop} resume={() => send(true)} resumeHint={resumeHint}
+          resumeDisabled={atCapacity || pending || layerLocked || importing || finalizing || managing}
+          check={() => attempt(() => api.continue({ id: projectId }))}/>
       </aside>
     </div>
 
     {modal && <div className="modal-backdrop" onMouseDown={event => { if (!pending && !managing && !exporting && event.target === event.currentTarget) setModal(''); }}>
       {modal === 'community' ? <CommunityDialog close={() => setModal('')}/>
-        : modal === 'updates' ? <UpdateDialog close={() => setModal('')} onChecked={setUpdateAvailable}/>
+        : modal === 'updates' ? <UpdateDialog close={() => setModal('')} status={updateStatus}
+          check={() => api['update-check']().then(setUpdateStatus)} download={() => api['update-download']()}
+          install={() => api['update-install']({ unsavedChanges: layerLocked })}
+          canInstall={!activeCount && !pending && !layerLocked && !managing && !finalizing && !importing && !exporting && !savingOriginal}/>
         : modal === 'trash' ? <TrashDialog entries={trashEntries} loading={trashLoading} error={trashError} managing={managing}
           close={() => setModal('')} retry={openTrash} restore={item => trashAction(item, true)} remove={item => trashAction(item, false)}/>
         : modal === 'export' ? <ExportDialog project={project?.name}
           version={activeVersion && 'v' + activeVersion.number + (isFinal ? ' 定稿' : '')}
           layer={view.layers?.find(layer => layer.id === exportLayer)?.label ?? exportLayer}
-          details={view.exportDetails} busy={exporting} error={exportError} close={() => setModal('')} save={exportVersion}/>
+          details={view.exportDetails} busy={exporting || savingOriginal} error={exportError} close={() => setModal('')} save={exportVersion}
+          repair={exportRepair && !mustContinue ? repairExport : null} onOptionsChange={() => { setExportError(''); setExportRepair(null); }}
+          saveOriginal={() => saveOriginal(version)}/>
         : <section className={'modal ' + (modal === 'settings' ? 'settings-modal' : '')} role="dialog" aria-modal="true" aria-labelledby="modal-title">
         <div className="modal-title"><h2 id="modal-title">{modal === 'new' ? '新建项目' : settingsTab === 'relay' ? '配置 Codex 中转站' : 'Codex 设置'}</h2>
           <IconButton icon={X} label="关闭" disabled={pending || managing} onClick={() => settingsTab === 'relay' && modal === 'settings' ? setSettingsTab('connection') : setModal('')}/></div>

@@ -6,8 +6,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { Projects } = require('../desktop/projects.cjs');
 const { Codex } = require('../desktop/codex.cjs');
-const { readSvg, selectLayers, svgExport, animateSvg, checkSkinBase } = require('../desktop/svg.cjs');
-const { openDrawingThread } = require('../desktop/drawing-threads.cjs');
+const { readSvg, selectLayers, svgExport, animateSvg, checkReferenceRepair, checkSkinBase } = require('../desktop/svg.cjs');
+const { openDrawingThread, pendingDrawingTurn } = require('../desktop/drawing-threads.cjs');
 const { validatePose, poseRoots, framePoses, animatedSvg } = require('../desktop/motion.cjs');
 const { createFla, createStaticFla } = require('../desktop/fla.cjs');
 const { drawingFailure } = require('../desktop/drawing-retry.cjs');
@@ -40,6 +40,25 @@ test('SVG export preserves the layer coordinate system and validates format conv
   assert.throws(() => svgExport(invalid('<path d="M0 0 A"/>'), null, false), /无效路径/);
   assert.throws(() => svgExport(invalid('<use href="#missing"/>'), null, false), /缺少 SVG 引用 #missing/);
   assert.throws(() => animateSvg(invalid('<path d="M0 0 L1e999 0"/>'), null, true), /图层「sample」/);
+});
+
+test('single-layer export follows cross-layer references and repairs preserve unrelated content', () => {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 30">'
+    + '<g id="piece"><use href="#shape"/></g>'
+    + '<g id="source"><circle id="shape" cx="10" cy="10" r="8" fill="url(#paint)"/></g>'
+    + '<g id="palette"><defs><linearGradient id="paint"><stop stop-color="#fff"/></linearGradient></defs></g></svg>';
+  for (const exportSvg of [svgExport, animateSvg]) {
+    const result = readSvg(exportSvg(readSvg(svg), 'piece', false));
+    assert.deepEqual(result.layers.map(layer => layer.id), ['piece']);
+    assert.equal(result.root.getElementsByTagName('linearGradient').length, 1);
+  }
+  const broken = svg.replace('href="#shape"', 'href="#missing"');
+  assert.throws(() => svgExport(readSvg(broken), 'piece', false), { reference: 'missing' });
+  checkReferenceRepair(readSvg(broken), readSvg(svg), 'missing');
+  const patched = broken.replace('<g id="piece">', '<defs><use id="missing" href="#shape"/></defs><g id="piece">');
+  checkReferenceRepair(readSvg(broken), readSvg(patched), 'missing');
+  assert.doesNotThrow(() => animateSvg(readSvg(patched), 'piece', true));
+  assert.throws(() => checkReferenceRepair(readSvg(broken), readSvg(svg.replace('r="8"', 'r="7"')), 'missing'), /无关内容/);
 });
 
 test('static FLA exports local SVG references as editable geometry', () => {
@@ -225,28 +244,57 @@ test('model picker reads paginated models and preserves their API identifiers', 
   ]);
 });
 
-test('drawing sessions resume saved drafts and isolate historical branches', async () => {
-  const base = { id: 'v1', thread: 'main', turn: 'turn1' };
-  const project = { drawingThreads: [{ id: 'main', base: 'v2', branch: false, provider: 'local' }] };
+test('a project resumes its bound conversation through migration, historical edits, and failures', async () => {
+  const project = {
+    drawingThreads: [{ id: 'main', branch: false, provider: 'local' }, { id: 'old-branch', branch: true, provider: 'local' }],
+    drawingRetry: { thread: 'old-branch', provider: 'local' },
+  };
   const calls = [];
-  let head = 'turn1';
   const server = { async request(method, params) {
     calls.push([method, params]);
-    if (method === 'thread/fork') return { thread: { id: 'fork', turns: [{ id: head }] } };
+    if (method === 'thread/resume') return { thread: { id: params.threadId } };
     if (method === 'thread/start') return { thread: { id: 'fresh' } };
   } };
-  const open = (version, branch) => openDrawingThread(server, project, version, 'local', branch, {}, new Set());
-  assert.equal((await open({ id: 'v2' }, false)).id, 'main');
-  assert.equal((await open(base, true)).id, 'fork');
-  assert.equal(calls[0][0], 'thread/resume');
-  assert.equal(calls[1][1].lastTurnId, 'turn1');
-  head = 'turn2';
-  assert.equal((await open(base, true)).id, 'fresh');
-  assert.deepEqual(calls.slice(-3).map(([method]) => method), ['thread/fork', 'thread/archive', 'thread/start']);
-  project.drawingThreads.push({ id: 'fork', base: 'v1', branch: true, provider: 'local' });
-  assert.equal((await open(base, true)).id, 'fork');
-  server.request = async () => { throw new Error('thread missing'); };
-  await assert.rejects(open(base, true), { code: 'DRAWING_RESUME_FAILED' });
+  const open = (item = project, provider = 'local', choose) =>
+    openDrawingThread(server, item, provider, {}, new Set(), null, choose);
+  const { created, ...binding } = await open();
+  assert.equal(created, false);
+  assert.equal(binding.id, 'old-branch');
+  project.drawingThread = binding;
+  delete project.drawingRetry;
+  assert.equal((await open()).id, binding.id);
+  await assert.rejects(open(project, 'relay'), { code: 'DRAWING_RESUME_FAILED' });
+  const ambiguous = { versions: [{ thread: 'a' }, { thread: 'b' }] };
+  await assert.rejects(open(ambiguous), { code: 'DRAWING_RESUME_FAILED' });
+  assert.equal((await open(ambiguous, 'local', candidates => candidates[1])).id, 'b');
+  assert.equal((await open({})).id, 'fresh');
+  assert.deepEqual(calls.map(([method, params]) => [method, params.threadId]), [
+    ['thread/resume', 'old-branch'], ['thread/resume', 'old-branch'], ['thread/resume', 'b'], ['thread/start', undefined],
+  ]);
+  server.request = async method => {
+    assert.equal(method, 'thread/resume');
+    throw new Error('thread missing');
+  };
+  await assert.rejects(open(), { code: 'DRAWING_RESUME_FAILED' });
+});
+
+test('continuation reconciles the exact turn or submission marker before sending again', () => {
+  const retry = { operationId: 'submission' };
+  const turn = { id: 'turn-1', status: 'inProgress', items: [{ type: 'userMessage', clientId: 'submission' }] };
+  const history = (type, turns = [turn]) => ({ status: { type }, turns });
+  assert.deepEqual(pendingDrawingTurn(history('active'), retry), { state: 'live', turn });
+  assert.equal(pendingDrawingTurn(history('idle'), retry).state, 'unknown');
+  assert.equal(pendingDrawingTurn(history('notLoaded'), retry).state, 'unknown');
+  assert.equal(pendingDrawingTurn(history('idle', []), { ...retry, turn: turn.id }).state, 'unknown');
+  assert.equal(pendingDrawingTurn(history('idle', []), retry).state, 'absent');
+  const ended = { ...turn, status: 'completed' };
+  assert.deepEqual(pendingDrawingTurn(history('idle', [ended]), { turn: turn.id }), { state: 'ended', turn: ended });
+  assert.equal(pendingDrawingTurn(history('active', [ended]), retry).state, 'unknown');
+  assert.equal(pendingDrawingTurn(history('systemError', [ended]), retry).state, 'ended');
+  assert.equal(pendingDrawingTurn(history('systemError', []), retry).state, 'unknown');
+  assert.equal(pendingDrawingTurn(history('idle', [{ status: 'completed' }]), retry).state, 'unknown');
+  assert.equal(drawingFailure('HTTP 400 invalid_request_error: Upstream service temporarily unavailable'), 'temporary');
+  assert.equal(drawingFailure('HTTP 400 invalid_request_error: invalid model parameter'), 'other');
 });
 
 test('expression skin fills the viewBox in a single opaque, independently hideable layer', () => {

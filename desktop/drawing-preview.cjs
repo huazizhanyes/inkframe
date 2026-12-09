@@ -17,7 +17,7 @@ async function drawingFrame(svg, signal = AbortSignal.timeout(5000)) {
   catch { return null; }
 }
 
-function observeDrawingPreview(cwd, publish, interval = previewInterval) {
+function observeDrawingPreview(cwd, publish, interval = previewInterval, archive) {
   let watcher;
   let timer;
   let stopped = false;
@@ -26,10 +26,12 @@ function observeDrawingPreview(cwd, publish, interval = previewInterval) {
   let previous;
   let publishedAt = 0;
   let lastSample;
+  let activeSample;
   const controller = new AbortController();
 
-  async function readDraft() {
-    for (const name of previewFiles) {
+  const numbered = name => /^draft-\d{4}\.svg$/.test(name);
+  async function readDraft(names) {
+    for (const name of names) {
       const file = path.join(cwd, name);
       const stat = await fs.lstat(file).catch(error => {
         if (error.code !== 'ENOENT') throw error;
@@ -51,14 +53,15 @@ function observeDrawingPreview(cwd, publish, interval = previewInterval) {
     pending = false;
     reading = true;
     try {
-      const svg = await readDraft();
+      const names = (await fs.readdir(cwd)).filter(numbered).sort().reverse();
+      const svg = await readDraft(['result.svg', ...names, 'progress.svg']);
       if (stopped || !svg || svg === lastSample) return;
       lastSample = svg;
       const frame = await drawingFrame(svg, AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]));
       if (!stopped && frame && frame !== previous) {
+        await publish(frame, svg);
         previous = frame;
         publishedAt = Date.now();
-        publish(frame);
       }
     } catch { /* The next file change can provide a complete snapshot. */ }
     finally {
@@ -70,12 +73,25 @@ function observeDrawingPreview(cwd, publish, interval = previewInterval) {
   function schedule() {
     if (stopped) return;
     pending = true;
-    if (!timer && !reading) timer = setTimeout(sample, Math.max(100, publishedAt + interval - Date.now()));
+    if (!timer && !reading) timer = setTimeout(() => { activeSample = sample(); }, Math.max(100, publishedAt + interval - Date.now()));
   }
 
+  const pendingReads = new Set();
+  function capture(name) {
+    // Read on notification so the preview throttle cannot discard an intermediate draft.
+    const read = readDraft([name]).then(async svg => {
+      if (!svg) return;
+      try { readSvg(svg); } catch { return; }
+      await archive(svg);
+    }).catch(() => {}).finally(() => pendingReads.delete(read));
+    pendingReads.add(read);
+  }
   try {
     watcher = watch(cwd, { persistent: false }, (_event, name) => {
-      if (!name || previewFiles.includes(name)) schedule();
+      if (!name || previewFiles.includes(name) || numbered(name)) {
+        if (name && archive) capture(name);
+        schedule();
+      }
     });
     watcher.on('error', () => watcher.close());
   } catch { /* An unavailable file watcher cannot block drawing. */ }
@@ -88,6 +104,7 @@ function observeDrawingPreview(cwd, publish, interval = previewInterval) {
     clearTimeout(timer);
     clearInterval(poll);
     watcher?.close();
+    return Promise.allSettled([...pendingReads, activeSample]);
   };
 }
 

@@ -7,7 +7,7 @@ const formats = {
 };
 const dimension = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 3, useGrouping: false });
 
-export function ExportDialog({ project, version, layer, details, busy, error, close, save }) {
+export function ExportDialog({ project, version, layer, details, busy, error, close, save, saveOriginal, repair, onOptionsChange }) {
   const [format, setFormat] = useState('svg');
   const [sizes, setSizes] = useState({});
   const confirm = useRef(null);
@@ -35,7 +35,7 @@ export function ExportDialog({ project, version, layer, details, busy, error, cl
           <div className="export-segments">
             {Object.entries(formats).map(([id, option]) => <label key={id}>
               <input type="radio" name="export-format" value={id} checked={format === id} autoFocus={id === 'svg'}
-                onChange={() => setFormat(id)}/>
+                onChange={() => { setFormat(id); onOptionsChange(); }}/>
               <span>{option.label}</span>
             </label>)}
           </div>
@@ -47,7 +47,11 @@ export function ExportDialog({ project, version, layer, details, busy, error, cl
               : fixedSize ? '写入明确的宽度和高度' : '使用可缩放画布'}</small>
           </span>
           <input type="checkbox" role="switch" checked={fixedSize} disabled={busy} aria-label="固定画布尺寸"
-            onChange={event => setSizes(previous => ({ ...previous, [format]: event.target.checked }))}/>
+            onChange={event => {
+              const checked = event.target.checked;
+              setSizes(previous => ({ ...previous, [format]: checked }));
+              onOptionsChange();
+            }}/>
         </label>
         {effects.length > 0 && <p className="export-note">
           <CircleAlert size={16} aria-hidden="true"/>
@@ -56,6 +60,8 @@ export function ExportDialog({ project, version, layer, details, busy, error, cl
         {error && <p className="work-dialog-error error-text" role="alert">{error}</p>}
       </div>
       <footer className="work-dialog-footer">
+        {repair && <button type="button" className="button" disabled={busy} onClick={repair}>从 {version} 修复导出</button>}
+        <button type="button" className="button" disabled={busy} onClick={saveOriginal}>另存原始 SVG</button>
         <button type="button" className="button" disabled={busy} onClick={close}>取消</button>
         <button type="submit" className="button primary" disabled={busy} ref={confirm}><Download size={15}/>{busy ? '正在导出…' : '导出'}</button>
       </footer>

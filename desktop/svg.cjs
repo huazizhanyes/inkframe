@@ -148,17 +148,90 @@ function exportDetails({ root, viewBox }) {
   return { dimensions: exportDimensions(root, viewBox), effects: [...effects] };
 }
 
-function validateExportReferences(root) {
-  const nodes = [root, ...Array.from(root.getElementsByTagName('*'))];
-  const ids = new Set(nodes.map(node => node.getAttribute('id')).filter(Boolean));
-  for (const node of nodes) {
+function svgNodes(root) {
+  return [root, ...Array.from(root.getElementsByTagName('*'))];
+}
+
+function* references(root) {
+  for (const node of svgNodes(root)) {
     for (const attr of Array.from(node.attributes)) {
       if (attr.namespaceURI === xmlns) continue;
       const value = attr.value.trim();
       const target = attr.localName === 'href' ? value.slice(1) : localUrl.exec(value)?.[1];
-      if (target && !ids.has(target)) throw new Error('导出范围内缺少 SVG 引用 #' + target + '。');
+      if (target) yield { target, node };
     }
   }
+}
+
+function validateExportReferences(root, original = root) {
+  const ids = new Set(svgNodes(root).map(node => node.getAttribute('id')).filter(Boolean));
+  const missing = new Set([...references(root)].map(ref => ref.target).filter(id => !ids.has(id)));
+  if (!missing.size) return;
+  const available = new Map(svgNodes(original).filter(node => node.hasAttribute('id')).map(node => [node.getAttribute('id'), node]));
+  let defs;
+  let count = 0;
+  let bytes = 0;
+  const serializer = new XMLSerializer();
+  for (const id of missing) {
+    if (ids.has(id)) continue;
+    const source = available.get(id);
+    if (!source) {
+      const error = new Error('导出范围内缺少 SVG 引用 #' + id + '。');
+      error.reference = id;
+      throw error;
+    }
+    const copy = source.cloneNode(true);
+    const nodes = svgNodes(copy);
+    count += nodes.length;
+    bytes += Buffer.byteLength(serializer.serializeToString(copy));
+    if (count > 100000 || bytes > svgLimit) throw new Error('单图层导出的引用定义过多。');
+    for (const node of nodes) {
+      const childId = node.getAttribute('id');
+      if (!childId) continue;
+      if (ids.has(childId)) node.removeAttribute('id');
+      else ids.add(childId);
+    }
+    if (!defs) {
+      defs = root.ownerDocument.createElementNS(svgNs, 'defs');
+      root.insertBefore(defs, root.firstChild);
+    }
+    defs.appendChild(copy);
+    for (const ref of references(copy)) if (!ids.has(ref.target)) missing.add(ref.target);
+  }
+}
+
+function checkReferenceRepair(before, after, id) {
+  const original = before.root.cloneNode(true);
+  const revised = after.root.cloneNode(true);
+  const originalIds = new Set(svgNodes(original).map(node => node.getAttribute('id')).filter(Boolean));
+  for (const node of svgNodes(revised)) {
+    if (node.getAttribute('id') === id && !originalIds.has(id)) {
+      if (node.parentNode.localName !== 'defs') throw new Error('补齐的 SVG 定义需要放在 defs 中。');
+      node.parentNode.removeChild(node);
+    }
+  }
+  const source = svgNodes(original).filter(node => node.localName !== 'defs');
+  const result = svgNodes(revised).filter(node => node.localName !== 'defs');
+  if (source.length !== result.length) throw new Error('导出修复改动了无关图形。');
+  for (const { target, node } of [...references(original)]) {
+    if (target !== id) continue;
+    const index = source.indexOf(node);
+    if (index < 0 || result[index].localName !== node.localName) continue;
+    for (const attr of Array.from(node.attributes)) {
+      if ((attr.localName === 'href' ? attr.value.trim().slice(1) : localUrl.exec(attr.value.trim())?.[1]) !== id) continue;
+      result[index].setAttributeNS(attr.namespaceURI, attr.name, attr.value);
+    }
+  }
+  for (const root of [original, revised]) {
+    for (const node of svgNodes(root).reverse()) {
+      for (const child of Array.from(node.childNodes)) {
+        if (child.nodeType === 8 || child.nodeType === 3 && !child.data.trim()
+          && !['text', 'tspan', 'title', 'desc'].includes(node.localName)) node.removeChild(child);
+      }
+      if (node.localName === 'defs' && !node.hasChildNodes() && !node.attributes.length) node.parentNode.removeChild(node);
+    }
+  }
+  if (!original.isEqualNode(revised)) throw new Error('导出修复改动了无关内容，已保留原版本。');
 }
 
 function svg11(root, viewBox, fixedSize) {
@@ -229,7 +302,7 @@ function normalizePaths(root, viewBox, fixedSize) {
 function svgExport(info, layer, fixedSize) {
   const selected = layer ? readSvg(selectLayers(info.root, new Set([layer]))) : info;
   const copy = selected.root.cloneNode(true);
-  validateExportReferences(copy);
+  validateExportReferences(copy, info.root);
   for (const node of Array.from(copy.getElementsByTagNameNS(svgNs, 'path'))) {
     try { absolutePath(node.getAttribute('d') ?? ''); }
     catch (error) { throw new Error('SVG 导出遇到无效路径。' + error.message, { cause: error }); }
@@ -289,7 +362,12 @@ function animateSvg(info, layer, fixedSize) {
     const href = use.getAttribute('href') ?? use.getAttributeNS(xlinkNs, 'href');
     const id = href?.trim().slice(1);
     const target = definitions.get(id);
-    if (!target || !targets.has(target.localName)) throw new Error('Animate 兼容导出找不到可展开的图形引用。');
+    if (!target) {
+      const error = new Error('Animate 兼容导出缺少 SVG 引用 #' + id + '。');
+      error.reference = id;
+      throw error;
+    }
+    if (!targets.has(target.localName)) throw new Error('Animate 兼容导出无法展开图形引用 #' + id + '。');
     if (chain.includes(id)) throw new Error('Animate 兼容导出遇到循环图形引用。');
     if (chain.length >= 32 || ++references > 4096) throw new Error('Animate 兼容导出的图形引用过多。');
     if (!sizes.has(id)) sizes.set(id, Buffer.byteLength(serializer.serializeToString(target)));
@@ -350,8 +428,8 @@ function animateSvg(info, layer, fixedSize) {
     }
   }
   expandTree(copy, []);
+  validateExportReferences(copy, root);
   normalizePaths(copy, info.viewBox, fixedSize);
-  validateExportReferences(copy);
   svg11(copy, info.viewBox, fixedSize);
   const output = serializer.serializeToString(copy);
   readSvg(output);
@@ -456,4 +534,4 @@ function checkSkinBase({ root, viewBox }) {
   }
 }
 
-module.exports = { readSvg, previewSvg, layerDetails, selectLayers, exportDetails, svgExport, animateSvg, editLayers, checkLayerEdit, checkSkinBase };
+module.exports = { readSvg, previewSvg, layerDetails, selectLayers, exportDetails, svgExport, animateSvg, editLayers, checkLayerEdit, checkReferenceRepair, checkSkinBase };
