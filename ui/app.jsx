@@ -1261,7 +1261,7 @@ function App() {
 
       <main className="main-area">
         <div className="project-bar">
-          <div className="project-heading"><ProjectIcon size={19}/><h1>{project?.name || '工作台'}</h1>{pinned ? <span className="version-tag">{pinned.label}</span> : activeVersion && <><span className="version-tag">v{activeVersion.number}</span>
+          <div className="project-heading"><ProjectIcon size={19}/><h1 title={project?.name}>{project?.name || '工作台'}</h1>{pinned ? <span className="version-tag">{pinned.label}</span> : activeVersion && <><span className="version-tag">v{activeVersion.number}</span>
             {!showDraft && activeVersion.model && <span className="version-model" title={'绘制模型：' + activeVersion.model}>{modelLabel({ id: activeVersion.model })}</span>}</>}</div>
           <div className="project-actions"><button className="button" popoverTarget="import-options" disabled={!canImport}><FolderOpen size={15}/>导入<ChevronDown size={13}/></button>
             {canImport && <div key={projectId} id="import-options" popover="auto" role="group" aria-label="导入方式">

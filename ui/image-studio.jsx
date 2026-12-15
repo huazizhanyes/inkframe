@@ -446,7 +446,7 @@ export function ImageStudio({ visible, blocked, codex, models, openSettings, han
         {!list.length && <p>{filter ? '没有匹配的对话' : '暂无历史对话'}</p>}</nav>
     </aside>
     <section className="chat-main" aria-label="生图对话">
-      <header className="chat-heading"><MessageSquare size={17}/><h2>{chat?.title || '新对话'}</h2>
+      <header className="chat-heading"><MessageSquare size={17}/><h2 title={chat?.title}>{chat?.title || '新对话'}</h2>
         {chat && <small>{chat.turns.length} 轮对话</small>}</header>
       <div className="chat-scroll" ref={scroller} onScroll={e => {
         const el = e.currentTarget;

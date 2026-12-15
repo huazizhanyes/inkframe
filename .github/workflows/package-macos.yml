@@ -45,6 +45,7 @@ jobs:
           cache: npm
       - name: Install and test
         run: |
+          : "${INKFRAME_MAC_UPDATE_URL:?Set the INKFRAME_MAC_UPDATE_URL repository variable before releasing}"
           test "v$(node -p 'require("./package.json").version')" = "$RELEASE_TAG"
           test "$(node -p process.arch)" = "$TARGET_ARCH"
           npm ci
@@ -130,6 +131,12 @@ jobs:
             delete env.CODEX_CLI_PATH;
             const app = await _electron.launch({ executablePath, env, args: ['--user-data-dir=' + profile] });
             try {
+              const feed = require('./desktop/update-config.cjs').genericUpdateProvider(process.env.INKFRAME_MAC_UPDATE_URL);
+              const installed = await app.evaluate(({ app }) => {
+                const pkg = JSON.parse(process.getBuiltinModule('node:fs').readFileSync(app.getAppPath() + '/package.json', 'utf8'));
+                return { version: pkg.version, url: pkg.macUpdateUrl };
+              });
+              assert.deepEqual(installed, { version: require('./package.json').version, url: feed.url });
               const page = await app.firstWindow();
               await page.getByRole('heading', { name: '橘子微笑' }).waitFor();
               assert.equal(await page.evaluate(() => document.documentElement.dataset.platform), 'darwin');
@@ -193,7 +200,6 @@ jobs:
 
   mac-update-manifest:
     needs: package
-    if: ${{ vars.INKFRAME_MAC_UPDATE_URL != '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

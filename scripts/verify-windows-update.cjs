@@ -1,0 +1,33 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { createHash } = require('node:crypto');
+const { extractFile } = require('@electron/asar');
+const { load } = require('js-yaml');
+const { genericUpdateProvider } = require('../desktop/update-config.cjs');
+const { version } = require('../package.json');
+
+const dist = process.argv[2] || 'dist';
+const resources = path.join(dist, 'win-unpacked', 'resources');
+const feed = genericUpdateProvider(process.env.INKFRAME_UPDATE_URL);
+assert.ok(feed, 'Missing INKFRAME_UPDATE_URL');
+const pkg = JSON.parse(extractFile(path.join(resources, 'app.asar'), 'package.json'));
+assert.equal(pkg.version, version);
+assert.equal(pkg.domesticUpdates, true);
+const config = load(fs.readFileSync(path.join(resources, 'app-update.yml'), 'utf8'));
+assert.equal(config.provider, feed.provider);
+assert.equal(config.url, feed.url);
+
+const manifest = load(fs.readFileSync(path.join(dist, 'latest.yml'), 'utf8'));
+const name = `Inkframe-${version}-Windows-x64.exe`;
+const installer = path.join(dist, name);
+assert.equal(manifest.version, version);
+assert.equal(manifest.path, name);
+assert.equal(manifest.files.length, 1);
+assert.equal(manifest.files[0].url, name);
+assert.equal(manifest.files[0].size, fs.statSync(installer).size);
+assert.ok(fs.statSync(installer + '.blockmap').size > 0);
+const digest = createHash('sha512').update(fs.readFileSync(installer)).digest('base64');
+assert.equal(manifest.sha512, digest);
+assert.equal(manifest.files[0].sha512, digest);
+console.log('Verified Windows updater, feed, installer checksum and blockmap:', version);

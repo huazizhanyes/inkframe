@@ -17,7 +17,8 @@ async function main() {
   const store = new Projects(path.join(folder, 'projects'), resources);
   const gallery = path.join(folder, 'image-studio');
   const source = path.join(resources, 'demo', 'orange-reference.png');
-  const art = { id: randomUUID(), chatId: randomUUID(), prompt: '图库作品', status: 'done',
+  const prompt = '图库作品，暖色光线，保留轮廓与细节。'.repeat(40) + 'A'.repeat(800);
+  const art = { id: randomUUID(), chatId: randomUUID(), prompt, status: 'done',
     ext: 'png', width: 512, height: 512, created: Date.now() };
   let electron, page;
   const errors = [];
@@ -36,6 +37,14 @@ async function main() {
     assert.equal(await page.locator('.project-row.active small span').first().innerText(), type);
     assert.equal(await page.locator('.first-draft :is(h2, p, .draft-icon)').count(), 0);
     assert.equal(await page.locator('[role=dialog]').count(), 0);
+  }
+  async function checkHeading(selector, title) {
+    const heading = page.locator(selector);
+    await heading.waitFor();
+    assert.equal(await heading.getAttribute('title'), title);
+    assert.ok(await heading.evaluate(el => el.clientWidth > 0 && el.scrollWidth > el.clientWidth
+      && getComputedStyle(el).textOverflow === 'ellipsis'));
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   }
   async function checkNewDefault() {
     await button('新建项目').click();
@@ -83,8 +92,13 @@ async function main() {
     await checkDraft('场景');
     for (let i = 0; i < 2; i++) {
       await button('生图').click();
+      await checkHeading('.chat-heading h2', prompt);
+      assert.equal(await page.locator('.chat-bubble').textContent(), prompt);
+      assert.ok(await page.locator('.chat-main').evaluate(el => el.scrollWidth <= el.clientWidth));
       await button('去绘制').click();
-      await page.locator('.project-row.active .project[title="图库作品"]').waitFor();
+      await page.locator('.project-row.active .project[title^="图库作品"]').waitFor();
+      await checkHeading('.project-heading h1', prompt.slice(0, 40));
+      assert.ok(await page.locator('.project-bar').evaluate(el => el.scrollWidth <= el.clientWidth));
       await checkDraft(handoffLabel);
       const [current, ...others] = await store.list();
       assert.equal(others.length, before.length + i);
@@ -102,7 +116,7 @@ async function main() {
     await electron.close();
     await launch();
     await checkDraft(handoffLabel);
-    await page.locator('.project[title="图库作品"]').nth(1).click();
+    await page.locator('.project[title^="图库作品"]').nth(1).click();
     await checkDraft('表情');
     await open('项目乙');
     await checkDraft('场景');

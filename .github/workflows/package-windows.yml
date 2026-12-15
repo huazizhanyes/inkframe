@@ -32,6 +32,7 @@ jobs:
           cache: npm
       - name: Check version and install
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:INKFRAME_UPDATE_URL)) { throw 'Set the INKFRAME_UPDATE_URL repository variable before releasing' }
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           if ($env:RELEASE_TAG -ne "v$version") { throw 'Unexpected release tag' }
           npm ci
@@ -56,6 +57,8 @@ jobs:
           npm run package -- --x64 "--config.win.artifactName=Inkframe-$version-Windows-x64.exe"
       - name: Verify packaged files
         run: |
+          node scripts/verify-windows-update.cjs
+          if ($LASTEXITCODE) { throw 'Windows update verification failed' }
           $bundle = 'dist/win-unpacked/resources/workbench'
           if ((& "$bundle/codex-cli/bin/codex.exe" --version) -ne 'codex-cli 0.172.0') { throw 'Incorrect bundled CLI' }
           foreach ($kind in 'character','head','redraw','faithful','scene','prop') {
