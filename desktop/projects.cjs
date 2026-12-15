@@ -2,17 +2,21 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { createHash, randomUUID } = require('node:crypto');
+const { checkImageSize } = require('./image-size.cjs');
 const { isDrawable, rasterize } = require('./drawing-render.cjs');
 const { createStaticFla } = require('./fla.cjs');
 const { readSvg, previewSvg, layerDetails, selectLayers, exportDetails, svgExport, animateSvg, editLayers, checkLayerEdit, checkReferenceRepair, checkSkinBase } = require('./svg.cjs');
 
+const { angles } = require('./drawing-plan.cjs');
 const skills = {
+  auto: null,
+  head: 'layered-svg-head',
+  faithful: 'layered-svg-faithful',
   expression: 'layered-svg-redraw',
   scene: 'layered-svg-scene',
   prop: 'layered-svg-prop',
   character: 'layered-svg-character',
 };
-const characterV3Reference = 'a7917a8baa0b227c924eee6ee15c6aee3204023e28cbcd9ac397a74981f2c570';
 const referenceLimit = 15 * 1024 * 1024;
 const projectIdPattern = /^[\da-f-]{36}$/;
 const trashEntryPattern = /^(\d{13})_([\da-f-]{36})$/;
@@ -60,16 +64,40 @@ async function writeJson(file, data) {
   await fs.rename(staged, file);
 }
 
+async function fileInfo(file) {
+  try { return await fs.lstat(file); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
+
 class Projects {
   constructor(folder, resources, decodeImage) {
     this.folder = folder;
     this.resources = resources;
     this.decodeImage = decodeImage;
+    this.workspaceRoot = path.join(folder, '.inkframe-work');
+    this.thumbnails = new Map();
   }
 
   directory(id) {
     if (!projectIdPattern.test(id)) throw new Error('项目 ID 无效。');
     return path.join(this.folder, id);
+  }
+
+  workspaceDirectory(id) {
+    if (!projectIdPattern.test(id)) throw new Error('项目 ID 无效。');
+    return path.join(this.workspaceRoot, id);
+  }
+
+  async drawingWorkspace(id, work) {
+    if (!/^turn-[\w-]+$/.test(work ?? '')) return null;
+    for (const parent of [this.workspaceDirectory(id), path.join(this.directory(id), 'work')]) {
+      const candidate = path.join(parent, work);
+      const stat = await fs.lstat(candidate).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (stat?.isDirectory()) return candidate;
+    }
+    return null;
   }
 
   async list() {
@@ -165,6 +193,16 @@ class Projects {
     await changeTrash(async () => {
       await fs.rm(await this.trashEntry(key, id), { recursive: true, maxRetries: 2 });
     }, '永久删除未完成');
+    try {
+      const active = await fs.lstat(this.directory(id)).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (active || (await this.listTrash()).some(item => item.id === id)) return;
+      if (!(await fs.lstat(this.workspaceRoot)).isDirectory()) return;
+      await fs.rm(this.workspaceDirectory(id), { recursive: true, force: true, maxRetries: 2 });
+    } catch (error) {
+      if (error.code !== 'ENOENT') console.warn('drawing-work-cleanup', { id, code: error.code });
+    }
   }
 
   async save(project) {
@@ -186,14 +224,23 @@ class Projects {
     const staging = await fs.mkdtemp(path.join(folder, '.inkframe-migration-'));
     const copied = [];
     try {
-      for (const { id } of projects) {
-        await fs.cp(this.directory(id), path.join(staging, id), {
-          recursive: true, force: false, errorOnExist: true,
-          filter: async source => {
-            if ((await fs.lstat(source)).isSymbolicLink()) throw new Error('项目中存在链接文件，无法复制项目。');
-            return true;
-          },
-        });
+      const options = {
+        recursive: true, force: false, errorOnExist: true,
+        filter: async source => {
+          if ((await fs.lstat(source)).isSymbolicLink()) throw new Error('项目中存在链接文件，无法复制项目。');
+          return true;
+        },
+      };
+      for (const { id, drawingRetry } of projects) {
+        const target = path.join(staging, id);
+        await fs.cp(this.directory(id), target, options);
+        const work = await this.drawingWorkspace(id, drawingRetry?.work);
+        if (work && path.dirname(work) === this.workspaceDirectory(id)) {
+          // Include the in-progress files in the copy so it can recover independently.
+          const destination = path.join(target, 'work', path.basename(work));
+          await fs.mkdir(path.dirname(destination), { recursive: true });
+          await fs.cp(work, destination, options);
+        }
       }
       for (const { id } of projects) {
         const target = path.join(folder, id);
@@ -209,11 +256,18 @@ class Projects {
     return copied;
   }
 
-  async create(type, name) {
+  async create(type, name, reference) {
     if (!Object.hasOwn(skills, type)) throw new Error('项目类型无效。');
     const project = { id: randomUUID(), type, name: projectName(name), versions: [], reference: null, created: new Date().toISOString() };
-    await fs.mkdir(this.directory(project.id), { recursive: true });
-    return this.save(project);
+    const folder = this.directory(project.id);
+    await fs.mkdir(folder, { recursive: true });
+    try {
+      if (reference) return await this.importReferenceData(project, reference.data, reference.name);
+      return await this.save(project);
+    } catch (error) {
+      await fs.rm(folder, { recursive: true, force: true });
+      throw error;
+    }
   }
 
   async rename(project, name) {
@@ -237,6 +291,7 @@ class Projects {
       : null;
     if (!format) throw new Error('请选择 PNG、JPEG 或 WebP 参考图。');
     const [extension, mime] = format;
+    checkImageSize(data);
     if (this.decodeImage && !await this.decodeImage(data.toString('base64'), mime)) {
       throw new Error('参考图无法解码，请检查图片是否完整。');
     }
@@ -249,11 +304,7 @@ class Projects {
       if (!Object.hasOwn(version, 'reference')) version.reference = project.reference;
     }
     project.reference = reference;
-    if (project.type === 'character' && !project.versions.length
-      && createHash('sha256').update(data).digest('hex') === characterV3Reference) {
-      const approved = path.join(this.resources, 'skills', skills.character, 'assets', 'character-v3.svg');
-      return this.snapshot(project, approved, { label: '已验收 V3', model: null, reference });
-    }
+    delete project.drawingPlan;
     return this.save(project);
   }
 
@@ -277,7 +328,10 @@ class Projects {
       throw error;
     });
     return Promise.all(names.filter(name => projectIdPattern.test(name)).map(async name => {
-      try { return JSON.parse(await fs.readFile(path.join(folder, name, 'record.json'), 'utf8')); }
+      try {
+        const group = JSON.parse(await fs.readFile(path.join(folder, name, 'record.json'), 'utf8'));
+        if (group.id === name) return group;
+      }
       catch (error) { if (error.code !== 'ENOENT') throw error; }
     })).then(groups => groups.filter(Boolean));
   }
@@ -287,15 +341,77 @@ class Projects {
     return Math.max(0, ...project.versions.map(v => v.number), ...groups.map(g => g.number)) + 1;
   }
 
-  async openHistory(project, groupId, parent, prompt) {
+  async historyStorage(project, selection) {
+    const { id, versions, drawingRetry } = project;
+    const root = this.directory(id);
+    const result = { total: 0, groups: [], freed: 0 };
+    const cleanup = [];
+    if (!(await fileInfo(root))?.isDirectory() || !(await fileInfo(path.join(root, 'history')))?.isDirectory()) return result;
+    const hasVersions = (await fileInfo(path.join(root, 'versions')))?.isDirectory();
+    const completed = new Map(versions.filter(v => v.historyId && projectIdPattern.test(v.id)).map(v => [v.historyId, v]));
+    for (const group of await this.drawingHistory(id)) {
+      const folder = this.historyFolder(id, group.id);
+      const record = path.join(folder, 'record.json');
+      if (!(await fileInfo(folder))?.isDirectory() || !(await fileInfo(record))?.isFile()) continue;
+      const files = new Map();
+      let bytes = 0;
+      for (const { hash } of group.steps) {
+        if (!/^[a-f0-9]{64}$/.test(hash) || files.has(hash)) continue;
+        const file = path.join(folder, hash + '.svg');
+        const info = await fileInfo(file);
+        if (!info?.isFile()) continue;
+        bytes += info.size;
+        files.set(hash, file);
+      }
+      result.total += bytes;
+      const version = completed.get(group.id);
+      if (!bytes || !hasVersions || !version?.svgHash || drawingRetry?.historyId === group.id) continue;
+      const final = this.versionPath(project, version);
+      if (!(await fileInfo(path.dirname(final)))?.isDirectory() || !(await fileInfo(final))?.isFile()) continue;
+      result.groups.push({ id: group.id, number: version.number, count: files.size, bytes,
+        label: group.prompt || version.label || '首次绘制' });
+      if (!selection?.has(group.id)) continue;
+      if (createHash('sha256').update(await this.readArtwork(final, true)).digest('hex') !== version.svgHash) {
+        throw new Error(`V${version.number} 成品内容已变化，已停止清理。`);
+      }
+      cleanup.push({ group, record, version, files, bytes });
+    }
+    if (selection && cleanup.length !== selection.size) throw new Error('历史记录已变化，请重新打开后选择。');
+    for (const { group, record, version, files, bytes } of cleanup) {
+      const removed = new Set();
+      try {
+        for (const [hash, file] of files) {
+          await fs.unlink(file);
+          removed.add(hash);
+        }
+      } finally {
+        // Preserve the final step's review/model metadata. Its SVG is in versions/.
+        const steps = group.steps.filter(step => step.hash === version.svgHash || !removed.has(step.hash));
+        if (steps.length !== group.steps.length) await writeJson(record, { ...group, steps });
+      }
+      result.freed += bytes;
+    }
+    result.groups.sort((a, b) => b.number - a.number);
+    return result;
+  }
+
+  async openHistory(project, groupId, parent, prompt, model) {
     const folder = this.historyFolder(project.id, groupId);
     try { return JSON.parse(await fs.readFile(path.join(folder, 'record.json'), 'utf8')); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
-    const group = { id: groupId, number: await this.nextVersionNumber(project), parent, prompt,
+    const group = { id: groupId, number: await this.nextVersionNumber(project), parent, prompt, model,
       date: new Date().toISOString(), steps: [] };
     await fs.mkdir(folder, { recursive: true });
     await writeJson(path.join(folder, 'record.json'), group);
     return group;
+  }
+
+  async changeHistoryModel(id, group, model) {
+    // Older records only stored a model on the group. Preserve the attribution of existing drafts.
+    const steps = group.steps.map(step => ({ ...step, model: step.model ?? group.model }));
+    const next = { ...group, model, steps };
+    await writeJson(path.join(this.historyFolder(id, group.id), 'record.json'), next);
+    return next;
   }
 
   async saveHistoryStep(id, group, svg, hash, review) {
@@ -309,7 +425,7 @@ class Projects {
       await fs.writeFile(staged, svg, 'utf8');
       await fs.rename(staged, file);
       index = steps.length;
-      steps.push({ hash, date: new Date().toISOString(), label: index === 0 ? '初稿' : index === 1 ? '完善草稿' : '修订稿 ' + (index - 1) });
+      steps.push({ hash, model: group.model, date: new Date().toISOString(), label: index === 0 ? '初稿' : index === 1 ? '完善草稿' : '修订稿 ' + (index - 1) });
     } else if (!review) return group;
     if (review) steps[index] = { ...steps[index], reviews: [...(steps[index].reviews ?? []), review] };
     const next = { ...group, steps };
@@ -430,10 +546,28 @@ class Projects {
 
   async thumbnail(project, versionId) {
     const version = project.versions.find(item => item.id === versionId);
-    if (!version) return null;
-    const svg = await this.readArtwork(this.versionPath(project, version));
-    const image = await rasterize(readSvg(svg), 128);
-    return 'data:image/png;base64,' + image.toString('base64');
+    if (!version || !projectIdPattern.test(version.id)) return null;
+    const source = this.versionPath(project, version);
+    if (!this.thumbnails.has(source)) {
+      this.thumbnails.set(source, this.cachedThumbnail(source).finally(() => this.thumbnails.delete(source)));
+    }
+    return this.thumbnails.get(source);
+  }
+
+  async cachedThumbnail(source) {
+    const info = await fs.stat(source, { bigint: true });
+    const stamp = `${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+    const cache = path.join(path.dirname(source), 'thumbnail-128-v1.json');
+    const stored = await fs.readFile(cache, 'utf8').then(JSON.parse).catch(() => null);
+    const digest = data => createHash('sha256').update(data).digest('hex');
+    let data = stored?.data;
+    if (stored?.stamp !== stamp || typeof data !== 'string' || !data.startsWith('iVBORw0KGgo') || digest(data) !== stored.hash) {
+      const svg = await this.readArtwork(source);
+      data = (await rasterize(readSvg(svg), 128)).toString('base64');
+      // A read-only project must still be viewable.
+      await writeJson(cache, { stamp, data, hash: digest(data) }).catch(() => {});
+    }
+    return 'data:image/png;base64,' + data;
   }
 
   async view(project, versionId) {
@@ -461,8 +595,9 @@ class Projects {
   async recoveryArtwork(project) {
     const retry = project.drawingRetry;
     if (!retry) return null;
+    const work = await this.drawingWorkspace(project.id, retry.work).catch(() => null);
     const sources = [
-      /^turn-[\w-]+$/.test(retry.work ?? '') && path.join(this.directory(project.id), 'work', retry.work, 'visible.svg'),
+      work && path.join(work, 'visible.svg'),
       ...[retry.visible, retry.candidate].filter(name => /^turn-[\w-]+\.svg$/.test(name))
         .map(name => path.join(this.directory(project.id), 'recovery', name)),
     ];
@@ -510,13 +645,21 @@ class Projects {
   async stage(project, versionId, { includeReference = true, savedReference } = {}) {
     const base = project.versions.find(item => item.id === versionId);
     if (!base && (versionId || project.versions.length)) throw new Error('找不到要修改的版本。');
-    const parent = path.join(this.directory(project.id), 'work');
+    const parent = this.workspaceDirectory(project.id);
+    await fs.mkdir(this.workspaceRoot, { recursive: true });
+    if (!(await fs.lstat(this.workspaceRoot)).isDirectory()) throw new Error('绘制工作目录无效。');
     await fs.mkdir(parent, { recursive: true });
+    if (!(await fs.lstat(parent)).isDirectory()) throw new Error('绘制工作目录无效。');
     const cwd = await fs.mkdtemp(path.join(parent, 'turn-'));
     try {
       const name = skills[project.type];
+      if (!name) throw new Error('请先识别或选择首稿类型。');
       const skillFolder = path.join(cwd, '.agents', 'skills', name);
-      await fs.cp(path.join(this.resources, 'skills', name), skillFolder, { recursive: true });
+      const source = path.join(this.resources, 'skills', name);
+      if (project.type === 'character') {
+        await fs.mkdir(skillFolder, { recursive: true });
+        await fs.copyFile(path.join(source, 'SKILL.md'), path.join(skillFolder, 'SKILL.md'));
+      } else await fs.cp(source, skillFolder, { recursive: true });
       if (base) await fs.copyFile(this.versionPath(project, base), path.join(cwd, 'base.svg'));
       const image = includeReference ? (savedReference === undefined ? this.referenceFor(project, base) : savedReference) : null;
       let reference = null;
@@ -524,7 +667,13 @@ class Projects {
         reference = path.join(cwd, 'reference' + path.extname(image.file));
         await fs.copyFile(this.referencePath(project, image), reference);
       }
-      return { cwd, name, skillPath: path.join(skillFolder, 'SKILL.md'), reference, image, base };
+      const plan = image && project.drawingPlan?.file === image.file ? project.drawingPlan : null;
+      let sheet = null;
+      if (!base && project.type === 'character' && angles.includes(plan?.angle) && plan.angle !== 'other') {
+        sheet = path.join(cwd, 'construction.png');
+        await fs.copyFile(path.join(this.resources, 'character-views', plan.angle + '.png'), sheet);
+      }
+      return { cwd, name, sheet, plan, skillPath: path.join(skillFolder, 'SKILL.md'), reference, image, base };
     } catch (error) {
       await fs.rm(cwd, { recursive: true, force: true }).catch(() => {});
       throw error;

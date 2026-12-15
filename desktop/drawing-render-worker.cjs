@@ -10,9 +10,44 @@ function visible(image) {
   return false;
 }
 
-function render({ svg, visibilityOnly, crops }) {
+// Only adjacent pieces of the same arm are tested. Forearm includes the cuff.
+// Compare isolated alpha, not composited visibility (far limbs may be hidden).
+function touching(previous, image) {
+  const a = previous.pixels, b = image.pixels;
+  const row = image.width * 4;
+  for (let i = 3; i < a.length; i += 4) {
+    if (a[i] < 16) continue;
+    if (b[i] >= 16 || b[i-row] >= 16 || b[i+row] >= 16
+      || i % row > 3 && b[i-4] >= 16 || i % row < row-1 && b[i+4] >= 16) return true;
+  }
+  return false;
+}
+
+function render({ svg, visibilityOnly, crops, boundsOnly, parts }) {
+  if (parts) {
+    const { isolatedSvg } = require('./drawing-render.cjs');
+    const info = require('./svg.cjs').readSvg(svg);
+    // Batch the individual visibility checks in one isolated process.
+    return parts.map(({ ids, chain }) => {
+      const empty = [], gaps = [];
+      let previous;
+      for (const id of ids) {
+        const image = new Resvg(isolatedSvg(info, [id], 640), withoutSystemFonts).render();
+        if (!visible(image)) empty.push(id);
+        if (chain && previous && !touching(previous, image)) gaps.push(previous.id + ' / ' + id);
+        if (chain) previous = { id, pixels: image.pixels };
+      }
+      if (empty.length) return { empty, gaps };
+      return { empty, gaps, png: render({ svg: isolatedSvg(info, ids, 640) })[0].png };
+    });
+  }
   const hasText = /<(?:[^\s:<>]+:)?(?:text|tspan)(?=[\s/>])/.test(svg);
-  const image = new Resvg(svg, hasText ? undefined : withoutSystemFonts).render();
+  const renderer = new Resvg(svg, hasText ? undefined : withoutSystemFonts);
+  if (boundsOnly) {
+    const b = renderer.getBBox();
+    return [{ bounds: b && [b.x, b.y, b.width, b.height] }];
+  }
+  const image = renderer.render();
   if (visibilityOnly) return [{ visible: visible(image) }];
   const png = image.asPng();
   if (!crops) return [{ visible: visible(image), png }];

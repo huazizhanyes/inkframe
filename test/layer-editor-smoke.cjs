@@ -6,6 +6,7 @@ const path = require('node:path');
 const root = path.join(__dirname, '..');
 const demoSvg = path.join(root, 'resources', 'demo', 'orange.svg');
 const demoReference = path.join(root, 'resources', 'demo', 'orange-reference.png');
+const { autoRecognition } = require('../desktop/drawing-features.cjs');
 
 if (process.versions.electron) {
   const { EventEmitter } = require('node:events');
@@ -29,6 +30,7 @@ if (process.versions.electron) {
   codex.Codex = class extends EventEmitter {
     ready = Promise.resolve();
     stop() {}
+    async refreshModels() { return [{ id: 'gpt-6.3-astra', image: false }, { id: 'gpt-6.2-astra', image: true }, { id: 'gpt-6.1-sol', image: true }]; }
     async models() { return [{ id: 'gpt-6.2-sol', name: '6.2 Sol', image: true, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] }]; }
     async request(method, params) {
       mock.calls.push([method, params.threadId]);
@@ -36,6 +38,7 @@ if (process.versions.electron) {
         case 'account/read': return { account: { type: 'chatgpt' } };
         case 'config/read': return { config: { model: 'gpt-6.2-sol' } };
         case 'thread/start':
+          if (params.ephemeral) return { thread: { id: 'classification' } };
           if (!mock.parallel) await new Promise(resolve => { mock.connect = resolve; });
           return { thread: { id: 'test-thread-' + ++mock.next } };
         case 'thread/fork':
@@ -57,6 +60,19 @@ if (process.versions.electron) {
         case 'thread/name/set': return {};
         case 'thread/resume': return { thread: { id: params.threadId } };
         case 'turn/start': {
+          if (params.threadId === 'classification') {
+            mock.classifications = (mock.classifications || 0) + 1;
+            if (mock.classifications <= mock.failPlans) {
+              this.emit('notification', 'turn/completed', { threadId: 'classification', turn: { status: 'failed' } });
+              return { turn: { id: 'plan' } };
+            }
+            const plan = { target: 'prop', scope: 'other', angle: 'other', ambiguous: false, reason: '单个物件',
+              pose: '', occlusion: '', headBox: [], leftArm: 'none', rightArm: 'none', ...mock.plan };
+            this.emit('notification', 'turn/completed', { threadId: 'classification', turn: { status: 'completed',
+              items: [{ type: 'agentMessage', text: JSON.stringify(plan) }] } });
+            return { turn: { id: 'plan' } };
+          }
+          mock.lastModel = params.model;
           mock.efforts.push(params.effort);
           if (mock.dropNextSubmission) {
             mock.dropNextSubmission = false;
@@ -114,6 +130,7 @@ if (process.versions.electron) {
     if (startedAt !== undefined && !mock.parallel) await new Promise(resolve => { mock.validate = resolve; });
     return saveArtwork.call(this, project, svg, details, layer, startedAt, comparison);
   };
+  require('../desktop/providers.cjs').validateProvider = async () => {};
   require('../desktop/main.cjs');
 } else {
   run().catch(() => { process.exitCode = 1; });
@@ -164,7 +181,278 @@ async function run() {
   try {
     await launch();
     await heading('橘子微笑').waitFor();
+    await page.evaluate(() => window.workbench.verify('gpt-6.2-sol'));
+    await page.reload();
+    await heading('橘子微笑').waitFor();
+    if (process.env.INKFRAME_TEST_QUEUE) {
+      await electron.evaluate(({ dialog }, file) => {
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] });
+        dialog.showMessageBox = async () => ({ response: 0 });
+        Object.assign(globalThis.inkframeDrawingMock, { parallel: true, plan: { ambiguous: true } });
+      }, demoReference);
+      const ids = await page.evaluate(async file => {
+        const api = window.workbench;
+        const ids = [];
+        for (let n = 1; n <= 8; n++) {
+          const { id } = await api.create({ type: n === 8 ? 'auto' : 'prop', name: '排队项目 ' + n });
+          ids.push(id);
+          await api.reference({ id, file });
+          if (n <= 5) await api.run({ id, prompt: '', model: 'gpt-6.2-sol' });
+        }
+        return ids;
+      }, demoReference);
+      const card = n => page.locator(`.project[title="排队项目 ${n}"]`);
+      const tasks = () => page.evaluate(() => window.workbench.tasks());
+      const checkQueue = async (...expected) => {
+        const list = await tasks();
+        assert.equal(list.filter(item => item.phase !== 'queued').length, 5);
+        assert.deepEqual(list.filter(item => item.phase === 'queued').map(item => item.id), expected.map(n => ids[n - 1]));
+      };
+      const submit = async n => {
+        await card(n).click();
+        await page.getByLabel('首稿要求').fill('保留轮廓 ' + n);
+        await button(autoRecognition && n === 8 ? '识别并绘制' : '开始绘制').click();
+        await button('取消排队').waitFor();
+      };
+      await page.reload();
+      await page.getByText('绘制 5/5', { exact: true }).waitFor();
+      await card(6).click();
+      await page.getByLabel('首稿要求').fill('尚未提交');
+      await card(7).click();
+      assert.equal(await page.getByLabel('首稿要求').inputValue(), '');
+      await page.reload();
+      await card(6).click();
+      assert.equal(await page.getByLabel('首稿要求').inputValue(), '尚未提交');
+      for (const n of [6, 7, 8]) await submit(n);
+      await checkQueue(6, 7, 8);
+      await button('任务中心').click();
+      const row = n => page.locator('.state-1').filter({ hasText: `排队项目 ${n}` });
+      await row(8).getByLabel('置顶').click();
+      await row(8).getByText('排队 1').waitFor();
+      await checkQueue(8, 6, 7);
+      if (process.env.INKFRAME_CENTER_SCREENSHOT) await page.screenshot({ path: process.env.INKFRAME_CENTER_SCREENSHOT, animations: 'disabled' });
+      await row(8).locator('.queue-grip').dragTo(row(7));
+      await row(8).getByText('排队 3').waitFor();
+      await checkQueue(6, 7, 8);
+      await page.locator('.task-center').getByLabel('关闭').click();
+      await page.locator('.queue-detail').getByText(/当前第 3 位/).waitFor();
+      assert.equal(await electron.evaluate(() => globalThis.inkframeDrawingMock.classifications ?? 0), 0);
+      await assert.rejects(page.evaluate(id => window.workbench.run({ id, prompt: '', model: 'gpt-6.2-sol' }), ids[5]), /请等待/);
+      await card(7).click();
+      await button('取消排队').click();
+      await button('开始绘制').waitFor();
+      assert.equal(await page.getByLabel('首稿要求').inputValue(), '保留轮廓 7');
+      await checkQueue(6, 8);
+      await submit(7);
+      await page.reload();
+      await page.locator('.queue-summary').getByText('排队 3').waitFor();
+      await card(8).click();
+      await page.locator('.queue-detail').getByText(/当前第 2 位/).waitFor();
+      await checkQueue(6, 8, 7);
+      if (process.env.INKFRAME_QUEUE_SCREENSHOT) await page.screenshot({ path: process.env.INKFRAME_QUEUE_SCREENSHOT, animations: 'disabled' });
+      const queuedRunId = (await tasks()).find(task => task.id === ids[5]).runId;
+      await page.evaluate(id => window.workbench.stop({ id }), ids[0]);
+      await page.locator('.queue-detail').getByText(/当前第 1 位/).waitFor();
+      await checkQueue(8, 7);
+      await page.evaluate(args => window.workbench.stop(args), { id: ids[5], queuedRunId });
+      await card(6).click();
+      const finishDrawing = (n, failed = false) => electron.evaluate(async (_, { id, failed }) => {
+        const m = globalThis.inkframeDrawingMock;
+        const turn = Object.values(m.turns).find(t => t.cwd.includes(id) && t.status === 'inProgress');
+        if (failed) await m.finishById[turn.id]('failed', false, 'usageLimitExceeded');
+        else await m.finishById[turn.id]('completed');
+      }, { id: ids[n - 1], failed });
+      await finishDrawing(2);
+      if (autoRecognition) {
+        await card(8).getByText('待确认').waitFor({ timeout: 20000 });
+        await card(8).click();
+        await button('按道具绘制').waitFor();
+        assert.equal(await page.getByLabel('首稿要求').inputValue(), '保留轮廓 8');
+        await button('导入').click();
+        await button('选择文件').click();
+        await button('识别并绘制').waitFor();
+        assert.doesNotMatch(await card(8).innerText(), /待确认/);
+      } else {
+        await card(8).getByText('绘制中').waitFor({ timeout: 20000 });
+        await checkQueue(7);
+        await page.evaluate(id => window.workbench.stop({ id }), ids[7]);
+      }
+      await card(7).getByText('绘制中').waitFor();
+      await checkQueue();
+      assert.equal(await electron.evaluate(() => globalThis.inkframeDrawingMock.classifications ?? 0), autoRecognition ? 1 : 0);
+      await card(1).click();
+      await button('继续').click();
+      await button('取消排队').waitFor();
+      await card(2).click();
+      await page.getByLabel('绘制指令').fill('加粗轮廓');
+      await card(4).click();
+      await card(2).click();
+      assert.equal(await page.getByLabel('绘制指令').inputValue(), '加粗轮廓');
+      await button('发送修改').click();
+      await page.locator('.queue-detail').getByText('加粗轮廓').waitFor();
+      await checkQueue(1, 2);
+      await finishDrawing(3, true);
+      await page.locator('.queue-detail').getByText(/当前第 1 位/).waitFor();
+      await checkQueue(2);
+      await finishDrawing(4, true);
+      await page.locator('.queue-detail').waitFor({ state: 'detached' });
+      await page.waitForFunction(async ids => {
+        const tasks = await window.workbench.tasks();
+        return ids.every(id => tasks.some(task => task.id === id && task.phase === 'drawing'));
+      }, ids.slice(0, 2));
+      await checkQueue();
+      const threads = await electron.evaluate((_, id) => Object.values(globalThis.inkframeDrawingMock.turns)
+        .filter(t => t.cwd.includes(id)).map(t => t.thread), ids[0]);
+      assert.equal(threads.length, 2);
+      assert.equal(threads[0], threads[1]);
+      for (const id of ids.slice(2, 4)) await page.evaluate(id => window.workbench.continue({ id, model: 'gpt-6.2-sol' }), id);
+      await checkQueue(3, 4);
+      await button('任务中心').click();
+      await row(4).getByLabel('置顶').click();
+      await row(4).getByText('排队 1').waitFor();
+      const before = (await tasks()).filter(t => t.phase === 'queued').map(t => t.runId);
+      await electron.close();
+      await launch();
+      await page.locator('.queue-summary').getByText('排队 2').waitFor();
+      await checkQueue(4, 3);
+      assert.deepEqual((await tasks()).filter(t => t.phase === 'queued').map(t => t.runId), before);
+      assert.deepEqual(errors, []);
+      console.log('Verified 5 active + 3 queued, FIFO, cancel/resubmit, reload, pause, completion, failure, resume and revision.');
+      return;
+    }
+    if (process.env.INKFRAME_TEST_CLASSIFICATION) {
+      if (!autoRecognition) {
+        console.log('Skipped: automatic recognition is disabled.');
+        return;
+      }
+      await electron.evaluate(({ dialog }, file) => {
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] });
+        const mock = globalThis.inkframeDrawingMock;
+        mock.parallel = true;
+        mock.failPlans = 2;
+        mock.plan = { target: 'character', ambiguous: true, scope: 'half', angle: 'profile', leftArm: 'hand', rightArm: 'hand',
+          headBox: [0.1, 0.1, 0.7, 0.7], reason: '侧身人物' };
+      }, demoReference);
+      await button('新建项目').click();
+      assert.equal(await button('自动识别').getAttribute('aria-pressed'), 'true');
+      await button('道具').click();
+      await page.getByRole('textbox', { name: '项目名称' }).fill('冲突校验');
+      await button('创建项目').click();
+      await heading('冲突校验').waitFor();
+      await button('导入').click();
+      await button('选择文件').click();
+      await page.getByLabel('首稿要求').fill('保留交叉手臂');
+      await button('开始绘制').waitFor();
+      await button('首稿：自动识别').click();
+      await button('识别并绘制').click();
+      await button('正在识别主体与遮挡…').waitFor();
+      assert.doesNotMatch(await page.locator('.draft-options').innerText(), /重试|识别未完成/);
+      await button('按人物绘制').waitFor();
+      assert.equal(await electron.evaluate(() => globalThis.inkframeDrawingMock.classifications), 3);
+      assert.equal((await page.evaluate(() => window.workbench.tasks())).length, 0);
+      await button('按人物绘制').click();
+      const submittedInput = async index => {
+        for (let i = 0; i < 150; i++) {
+          const input = await electron.evaluate((_, n) => Object.values(globalThis.inkframeDrawingMock.turns)[n]?.items[0].content, index);
+          if (input) return input;
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        assert.fail('No drawing request');
+      };
+      const input = await submittedInput(0);
+      assert.match(input[0].text, /保留交叉手臂/);
+      assert.match(input[0].text, /upper-arm-left/);
+      assert.equal(path.basename(input[1].path), 'reference.png');
+      assert.equal(path.basename(input[2].path), 'construction.png');
+      const svg = await fs.readFile(demoSvg, 'utf8');
+      const reply = await electron.evaluate(async (_, svg) => {
+        const { success, contentItems } = await globalThis.inkframeDrawingMock.render({svg});
+        return { success, count: contentItems.length, text: contentItems[0].text };
+      }, svg);
+      assert.equal(reply.success, true, reply.text);
+      assert.match(reply.text, /头部对照/);
+      assert.match(reply.text, /缺少独立层/);
+      assert.equal(reply.count, 3);
+      await mock('finish', ['completed']);
+      await page.getByText('已保存待精修稿', { exact: true }).waitFor();
+      const saved = await page.evaluate(async () => (await window.workbench.projects()).find(p => p.name === '冲突校验'));
+      assert.equal(saved.type, 'character');
+      assert.equal(saved.versions[0].review.status, 'needs_work');
+      assert.deepEqual(saved.versions[0].review.checks.done, ['头部对照']);
+      assert.deepEqual(errors, []);
+      await electron.evaluate(() => {
+        globalThis.inkframeDrawingMock.plan = { target: 'character', scope: 'head', angle: 'front',
+          headBox: [0.1, 0.1, 0.7, 0.7], reason: '头像' };
+      });
+      await button('新建项目').click();
+      assert.equal(await button('道具').getAttribute('aria-pressed'), 'true');
+      await button('自动识别').click();
+      await page.getByRole('textbox', { name: '项目名称' }).fill('自动头像');
+      await button('创建项目').click();
+      await heading('自动头像').waitFor();
+      await button('导入').click();
+      await button('选择文件').click();
+      await button('识别并绘制').click();
+      await phase('绘制初稿');
+      const headInput = await submittedInput(1);
+      assert.equal(headInput.length, 2);
+      assert.match(headInput[0].text, /头像与局部/);
+      await mock('finish', ['completed']);
+      await page.getByText('已保存新版本', { exact: true }).waitFor();
+      const portrait = await page.evaluate(async () => (await window.workbench.projects()).find(p => p.name === '自动头像'));
+      assert.equal(portrait.type, 'head');
+      assert.equal(portrait.versions[0].review.status, 'pass');
+      assert.deepEqual(portrait.versions[0].review.checks.done, ['头部对照']);
+      assert.deepEqual(errors, []);
+      console.log('Verified classification conflict, reference order, paired head review, missing arm gate and automatic portrait.');
+      return;
+    }
     if (process.env.INKFRAME_TEST_HISTORY) {
+      assert.equal(await page.evaluate(() => Object.keys(window.workbench).some(k => k === 'finalize' || k.startsWith('motion-'))), false);
+      await button('连接设置').click();
+      await button('更换配置').click();
+      const key = page.getByLabel('API 密钥', { exact: true });
+      await key.fill('dummy');
+      assert.equal(await key.getAttribute('type'), 'password');
+      await button('显示密钥').click();
+      assert.equal(await key.getAttribute('type'), 'text');
+      await button('隐藏密钥').click();
+      assert.equal(await key.getAttribute('type'), 'password');
+      await button('关闭').click();
+      await button('图片生成').click();
+      await button('添加渠道').click();
+      await key.fill('dummy');
+      await button('显示密钥').click();
+      assert.equal(await key.getAttribute('type'), 'text');
+      await key.fill('');
+      assert.equal(await key.getAttribute('type'), 'password');
+      await button('模型').click();
+      await button('刷新模型').click();
+      const astra = page.getByLabel('在工具栏显示 6.3 Astra');
+      await astra.waitFor();
+      assert.equal(await page.locator('.model-row input:checked').count(), 3);
+      assert.ok(await astra.isEnabled());
+      await page.getByText('gpt-6.3-astra', { exact: true }).waitFor();
+      const extra = page.getByLabel('在工具栏显示 6.1 Sol');
+      assert.equal(await extra.isChecked(), false);
+      await extra.check();
+      await button('恢复默认').click();
+      assert.equal(await extra.isChecked(), false);
+      assert.equal(await astra.isChecked(), true);
+      await astra.uncheck();
+      await button('刷新模型').click();
+      await button('刷新模型').waitFor();
+      assert.equal(await astra.isChecked(), false);
+      await astra.check();
+      await button('关闭').click();
+      await button('Codex 模型与推理').click();
+      assert.deepEqual(await page.locator('[data-model]').evaluateAll(rows => rows.map(row => row.dataset.model)), ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra']);
+      await page.locator('[data-model="gpt-6.3-astra"]').click();
+      await page.getByRole('menuitemradio', { name: '高', exact: true }).click();
+      assert.equal(await button('Codex 模型与推理').getAttribute('title'), '6.3 Astra · 高');
+      await button('Codex 模型与推理').click();
+      await page.locator('[data-model="gpt-6.2-sol"]').click();
+      await page.getByRole('menuitemradio', { name: '高', exact: true }).click();
       await electron.evaluate(() => { globalThis.inkframeDrawingMock.parallel = true; });
       await button('新建项目').click();
       await button('道具').click();
@@ -174,6 +462,7 @@ async function run() {
         dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] });
       }, demoReference);
       await button('导入').click();
+      await button('选择文件').click();
       await button('开始绘制').click();
       await page.waitForFunction(async () => (await window.workbench.tasks())[0]?.phase === 'drawing');
       const ready = async () => {
@@ -194,7 +483,20 @@ async function run() {
       const first = final.replace('</svg>', '<!-- original -->\n</svg>');
       const second = final.replace('</svg>', '<!-- refined -->\n</svg>');
       await render({ svg: first, previewOnly: true });
+      await page.locator('.artboard .drawing-tips').waitFor();
+      assert.ok(await page.locator('.drawing-tips').evaluate(node => {
+        const canvas = node.closest('.artboard').getBoundingClientRect();
+        const rect = node.getBoundingClientRect();
+        return rect.left >= canvas.left && rect.right <= canvas.right && Math.abs(canvas.bottom - rect.bottom) < 15;
+      }));
+      const tips = page.locator('.tip-reel > div');
+      const pair = await tips.allTextContents();
+      assert.equal(pair.length, 2);
+      assert.notEqual(pair[0], pair[1]);
+      await page.waitForFunction(next => document.querySelector('.tip-reel > div')?.textContent === next, pair[1], { timeout: 9000 });
+      await page.locator('.live-draft .drawing-spinner').waitFor();
       await button('初稿').click();
+      await page.locator('.live-draft').waitFor({ state: 'hidden' });
       const preview = page.getByAltText('绘制草稿', { exact: true });
       await preview.waitFor();
       const originalPreview = await preview.getAttribute('src');
@@ -204,8 +506,14 @@ async function run() {
       assert.equal(await preview.getAttribute('src'), originalPreview);
       assert.equal(await page.locator('.history-step').count(), 2);
       await page.locator('.drawing-log summary').getByText('对照记录 · 2 轮').waitFor();
+      assert.ok(await button('Codex 模型与推理').isDisabled());
       await electron.evaluate(() => globalThis.inkframeDrawingMock.notifyError('responseStreamDisconnected', true));
       await page.locator('.drawing-connection').getByText(/正在重连/).waitFor();
+      await button('Codex 模型与推理').click();
+      await page.locator('[data-model="gpt-6.3-astra"]').click();
+      await page.getByRole('menuitemradio', { name: '高', exact: true }).click();
+      await page.locator('.timeline-model').filter({ hasText: '下次请求：6.3 Astra' }).waitFor();
+      assert.equal(await electron.evaluate(() => globalThis.inkframeDrawingMock.lastModel), 'gpt-6.2-sol');
       assert.doesNotMatch(await page.locator('.drawing-log').innerText(), /重连|重试/);
       await electron.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1000, 690));
       await page.waitForFunction(() => {
@@ -214,9 +522,13 @@ async function run() {
         return footer.bottom <= window.innerHeight + 1 && footer.top >= log.bottom - 1;
       });
       await button('回到实时画布').click();
+      await button('初稿').click();
       await button('暂停生成').click();
+      await button('回到当前画布').waitFor({ state: 'hidden' });
       await button('继续').waitFor();
       await footer.getByText('已暂停', { exact: true }).waitFor();
+      await page.locator('.panel-tabs button[aria-pressed=true]').filter({ hasText: '图层' }).waitFor();
+      await page.getByText('暂无成品图层').waitFor();
       assert.equal(await footer.locator('.draft-error').count(), 0);
       const turns = await electron.evaluate(() => globalThis.inkframeDrawingMock.turns);
       await electron.close();
@@ -233,11 +545,24 @@ async function run() {
       };
       await save('下载 V1 初稿 SVG', first);
       await save('下载 V1 完善草稿 SVG', second);
+      await button('Codex 模型与推理').click();
+      await page.locator('[data-model="gpt-6.2-sol"]').click();
+      await page.getByRole('menuitemradio', { name: '高', exact: true }).click();
       await button('继续').click();
       await page.waitForFunction(async () => (await window.workbench.tasks())[0]?.waitPhase === undefined && (await window.workbench.tasks())[0]?.phase === 'reviewing');
       await mock('finish', ['completed', false, null, false, { status: 'pass', notes: '草稿已核对。' }]);
       await button('另存 v1 原始 SVG').waitFor();
       await save('另存 v1 原始 SVG', second);
+      await page.locator('.panel-tabs button[aria-pressed=true]').filter({ hasText: '图层' }).waitFor();
+      assert.equal(await page.locator('.drawing-tips').count(), 0);
+      await button('连接设置').click();
+      await button('模型').click();
+      await button('刷新模型').click();
+      await page.getByLabel('在工具栏显示 6.3 Astra').waitFor();
+      await button('关闭').click();
+      await button('Codex 模型与推理').click();
+      await page.locator('[data-model="gpt-6.3-astra"]').click();
+      await page.getByRole('menuitemradio', { name: '高', exact: true }).click();
       assert.equal(await page.locator('.history-group').count(), 1);
       assert.equal(await page.locator('.history-step').count(), 2);
       await page.getByRole('textbox', { name: '绘制指令' }).fill('调整配色');
@@ -245,6 +570,10 @@ async function run() {
       await page.waitForFunction(async () => (await window.workbench.tasks())[0]?.phase === 'drawing');
       await mock('finish', ['completed']);
       await button('另存 v2 原始 SVG').waitFor();
+      assert.equal(await electron.evaluate(() => globalThis.inkframeDrawingMock.lastModel), 'gpt-6.3-astra');
+      assert.deepEqual(await page.locator('.history-model').allTextContents(), ['6.3 Astra', '6.2 Sol']);
+      await button('绘制记录').click();
+      assert.match(await page.locator('.timeline-model').innerText(), /gpt-6.3-astra/);
       assert.equal(await page.locator('.history-group').count(), 2);
       assert.match(await page.locator('.history-caption').first().innerText(), /V1/);
       const older = page.locator('.history-group').last();
@@ -263,11 +592,47 @@ async function run() {
       await phase('绘制修改稿');
       await mock('finish', ['failed', false, 'usageLimitExceeded']);
       await page.locator('.drawing-connection.error').getByText('已暂停', { exact: true }).waitFor();
+      await page.locator('.panel-tabs button[aria-pressed=true]').filter({ hasText: '图层' }).waitFor();
       assert.match(await page.locator('.drawing-connection.error').innerText(), /额度或余额不足/);
       await page.reload();
       await page.locator('.drawing-connection.error').getByText(/额度或余额不足/).waitFor();
+      await button('Codex 模型与推理').click();
+      await page.locator('[data-model="gpt-6.2-sol"]').click();
+      await page.getByRole('menuitemradio', { name: '低', exact: true }).click();
+      await button('继续').click();
+      await page.locator('.timeline-model').filter({ hasText: '绘制模型：gpt-6.2-sol' }).waitFor();
+      await page.locator('.history-group.live .history-model').filter({ hasText: '6.2 Sol' }).waitFor();
+      await ready();
+      await mock('finish', ['completed', false, null, false, { status: 'pass', notes: '核对完成。' }]);
+      await button('另存 v4 原始 SVG').waitFor();
+      assert.equal(await electron.evaluate(() => globalThis.inkframeDrawingMock.lastModel), 'gpt-6.2-sol');
+      assert.equal(await electron.evaluate(() => globalThis.inkframeDrawingMock.efforts.at(-1)), 'low');
+      const saved = await page.evaluate(async () => (await window.workbench.projects()).find(item => item.name === '版本留稿'));
+      assert.equal(saved.versions[0].model, 'gpt-6.2-sol');
+      assert.equal(saved.versions[1].model, 'gpt-6.3-astra');
+      const record = await page.evaluate(async id => (await window.workbench['drawing-history']({ id })).find(g => g.number === 4), saved.id);
+      assert.equal(record.model, 'gpt-6.2-sol');
+      assert.equal(record.steps[0].model, 'gpt-6.3-astra');
+      assert.ok(await page.locator('.history-tree').evaluate(el => el.scrollWidth <= el.clientWidth));
+      if (process.env.INKFRAME_HISTORY_SCREENSHOT) {
+        await page.evaluate(() => { document.documentElement.dataset.palette = 'berry'; });
+        await page.locator('.history-group').last().locator('.history-heading').click();
+        const bounds = await page.locator('.history-title').boundingBox();
+        const bottom = await page.locator('.history-group').last().boundingBox();
+        await page.screenshot({ path: process.env.INKFRAME_HISTORY_SCREENSHOT,
+          clip: { ...bounds, height: bottom.y + bottom.height + 5 - bounds.y } });
+      }
       assert.deepEqual(errors, []);
-      console.log('Verified grouped drafts, exact SVG downloads, pinned preview, repeated comparisons, reconnection, pause, restart, resume and V2.');
+      await button('历史草稿空间').click();
+      const storage = page.locator('.draft-storage');
+      await storage.locator('.storage-versions input').first().check();
+      await storage.getByText(/清理所选/).click();
+      if (process.env.INKFRAME_STORAGE_SCREENSHOT) await page.screenshot({ path: process.env.INKFRAME_STORAGE_SCREENSHOT });
+      await storage.getByText('确认永久清理').click();
+      await storage.waitFor({ state: 'detached' });
+      assert.ok(await page.evaluate(async ([id, version]) => !!(await window.workbench.view({ id, version })).svg, [saved.id, saved.versions[0].id]));
+      assert.deepEqual(errors, []);
+      console.log('Verified grouped drafts, exact SVG downloads, pinned preview, repeated comparisons, reconnection, pause, restart, resume, cleanup and V2.');
       return;
     }
     if (process.env.INKFRAME_TEST_RECOVERY_ONLY) {
@@ -302,10 +667,16 @@ async function run() {
       const svg = await fs.readFile(demoSvg, 'utf8');
       await electron.evaluate((_, svg) => globalThis.inkframeDrawingMock.render({ svg, previewOnly: true }), svg);
       await fail();
+      await page.waitForFunction(async () => (await window.workbench.tasks())[0]?.waitPhase === 'retrying');
+      assert.equal(await page.evaluate(async () => {
+        const [{ id, runId }] = await window.workbench.tasks();
+        return window.workbench['retry-model']({ id, runId, model: 'gpt-6.3-astra', effort: 'high' });
+      }), true);
       for (let attempt = 0; attempt < 100 && (await turns()).length < 3; attempt++) {
         await new Promise(resolve => setTimeout(resolve, 50));
       }
       const resumed = (await turns()).at(-1);
+      assert.equal(await electron.evaluate(() => globalThis.inkframeDrawingMock.lastModel), 'gpt-6.3-astra');
       assert.equal(resumed.thread, second.thread);
       assert.notEqual(resumed.id, second.id);
       assert.match(resumed.items[0].content[0].text, /candidate\.svg/);
@@ -314,6 +685,7 @@ async function run() {
       await electron.evaluate(() => globalThis.inkframeDrawingMock.finish('completed'));
       await idle();
       assert.equal((await project()).versions.length, 1);
+      assert.equal((await project()).versions[0].model, 'gpt-6.3-astra');
       console.log('Verified recovery from a disconnect with and without a draft.');
       return;
     }
@@ -380,7 +752,7 @@ async function run() {
       }
       assert.equal(await electron.evaluate(() => globalThis.inkframeUnloadCount), 1);
       await draft.waitFor();
-      await button('Codex 设置').click();
+      await button('连接设置').click();
       await button('存储').click();
       assert.ok(await button('选择文件夹').isDisabled());
       await button('关闭').click();
@@ -394,13 +766,15 @@ async function run() {
       await button('腮红').waitFor({ state: 'detached' });
       const pending = await source();
       await button('保存').click();
-      await page.getByText('v2 · 图层编辑').waitFor();
+      await button('另存 v2 原始 SVG').waitFor();
       await page.getByText('7 个对象图层').waitFor();
       assert.equal(await source(), pending);
-      await page.getByRole('button', { name: /v1 · 内置示例/ }).click();
+      const sample = page.locator('.history-group').filter({ hasText: '内置示例' });
+      if (await sample.locator('.history-heading').getAttribute('aria-expanded') === 'false') await sample.locator('.history-heading').click();
+      await sample.getByRole('button', { name: '成品', exact: true }).click();
       await page.getByText('8 个对象图层').waitFor();
       assert.equal(await source(), original);
-      await page.getByRole('button', { name: /v2 · 图层编辑/ }).click();
+      await page.locator('.history-group').filter({ hasText: '图层编辑' }).getByRole('button', { name: '成品', exact: true }).click();
       await page.getByText('7 个对象图层').waitFor();
 
       const output = path.join(folder, 'edited.svg');
@@ -434,6 +808,7 @@ async function run() {
       dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] });
     }, demoReference);
     await button('导入').click();
+    await button('选择文件').click();
     await button('开始绘制').click();
     await phase('连接绘制会话');
     await electron.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1000, 690));
@@ -463,7 +838,8 @@ async function run() {
     await draftPreview.waitFor();
     await draftPreview.evaluate(img => img.decode());
     await phase('完善草稿');
-    await page.getByText('暂无版本').waitFor();
+    await button('初稿').waitFor();
+    assert.equal(await button('另存 v1 原始 SVG').count(), 0);
     await assert.rejects(fs.access(path.join(stage, 'result.svg')), { code: 'ENOENT' });
     const revisedDraft = first.replace('</svg>', '<g id="progress-test"><rect width="5" height="5"/></g></svg>');
     assert.equal((await render({ svg: revisedDraft, previewOnly: true })).success, true);
@@ -479,8 +855,8 @@ async function run() {
     await draftPreview.waitFor({ state: 'detached' });
     await button('成品').click();
     await draftPreview.waitFor();
-    await button('停止生成').click();
-    await page.locator('.first-draft').getByText('任务已停止', { exact: true }).waitFor();
+    await button('暂停生成').click();
+    await page.locator('.drawing-connection.paused').waitFor();
     await page.getByRole('region', { name: '绘制进度' }).waitFor({ state: 'detached' });
     await draftPreview.waitFor();
     assert.equal(await button('草稿预览').count(), 0);
@@ -609,8 +985,9 @@ async function run() {
       if (index < 5) await page.evaluate(id => window.workbench.run({ id, prompt: '', model: 'gpt-6.2-sol' }), id);
     }
     await page.getByText('绘制 5/5', { exact: true }).waitFor();
-    assert.ok(await button('开始绘制').count() === 0 || await button('开始绘制').isDisabled());
-    await assert.rejects(page.evaluate(id => window.workbench.run({ id, prompt: '', model: 'gpt-6.2-sol' }), batch[5]), /已有 5 个/);
+    await page.evaluate(id => window.workbench.run({ id, prompt: '', model: 'gpt-6.2-sol' }), batch[5]);
+    await page.locator('.queue-detail').getByText(/当前第 1 位/).waitFor();
+    await button('取消排队').click();
     const pendingTurns = (await state()).turns.filter(turn => turn.status === 'inProgress');
     assert.equal(pendingTurns.length, 5);
     assert.equal(new Set(pendingTurns.map(turn => turn.thread)).size, 5);
@@ -724,8 +1101,8 @@ async function run() {
     await startDraw(exhausted);
     await finishTurn((await state()).turns.at(-1), 'failed', true, 'responseStreamDisconnected');
     await phase('等待自动重试');
-    await button('停止生成').click();
-    await page.locator('.first-draft').getByText('任务已停止', { exact: true }).waitFor();
+    await button('暂停生成').click();
+    await page.locator('.drawing-connection.paused').waitFor();
     assert.equal((await state()).turns.filter(turn => turn.thread === retryThread).length, 4);
 
     const portrait = await createProject('视觉复核与续接', '表情');
@@ -832,6 +1209,7 @@ async function run() {
     console.log('Verified the V3 right upper sleeve highlights independently of the right hand.');
   } catch (error) {
     console.error(error);
+    if (process.env.INKFRAME_TEST_CLASSIFICATION || process.env.INKFRAME_TEST_QUEUE) console.error(await page.locator('body').innerText());
     throw error;
   } finally {
     if (electron) {

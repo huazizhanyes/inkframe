@@ -1,10 +1,12 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { _electron } = require('playwright');
 const { Projects } = require('../desktop/projects.cjs');
+const { autoRecognition } = require('../desktop/drawing-features.cjs');
 const { readSvg } = require('../desktop/svg.cjs');
 
 const root = path.join(__dirname, '..');
@@ -17,9 +19,106 @@ const artwork = '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100
   + '<g id="dots"><use href="#dot"/><use href="#dot" x="80" transform="scale(1 .9)"/></g>'
   + '</svg>';
 
+async function checkImageAgent(electron) {
+  const upload = await fs.readFile(reference);
+  const firstImage = await fs.readFile(path.join(resources, 'skills', 'layered-svg-character', 'assets', 'right-shoulder-review.png'));
+  const secondImage = await fs.readFile(path.join(resources, 'branding', 'icon.png'));
+  const requests = [];
+  const plans = [
+    { source: 'new', prompt: '提升清晰度' },
+    { source: 'new', prompt: '头发换成蓝色' },
+    { source: 'default', prompt: '换成红色' },
+    { source: 'new', prompt: '一张全新的猫咪插画' },
+  ];
+  let editCount = 0;
+  const relay = http.createServer(async (req, res) => {
+    try {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = Buffer.concat(chunks);
+      const contentType = req.headers['content-type'];
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/v1/images/edits') {
+        const form = await new Response(body, { headers: { 'Content-Type': contentType } }).formData();
+        requests.push({ url: req.url, auth: req.headers.authorization, model: form.get('model'),
+          original: Buffer.from(await form.get('image').arrayBuffer()), prompt: form.get('prompt') });
+        if (++editCount >= 3) {
+          res.statusCode = 404;
+          res.end(JSON.stringify({ error: { message: 'Endpoint unavailable' } }));
+        } else {
+          res.end(JSON.stringify({ data: [{ b64_json: (editCount === 1 ? firstImage : secondImage).toString('base64') }] }));
+        }
+        return;
+      }
+      const payload = JSON.parse(body);
+      const tool = payload.tools[0];
+      requests.push({ url: req.url, tool, payload });
+      const plan = tool.type === 'function' && plans.shift();
+      const output = plan ? { type: 'function_call', name: 'render_image', arguments: JSON.stringify(plan) }
+        : tool.type === 'image_generation' ? { type: 'image_generation_call', action: tool.action, result: firstImage.toString('base64') }
+        : { type: 'message', content: [{ text: '可以。' }] };
+      res.end(JSON.stringify({ output: [output] }));
+    } catch (error) {
+      res.statusCode = 500;
+      res.end(JSON.stringify({ error: { message: error.message } }));
+    }
+  });
+  await new Promise(resolve => relay.listen(0, '127.0.0.1', resolve));
+  try {
+    const [first, second, cited, fresh, chat] = await electron.evaluate(async ({ app, safeStorage }, params) => {
+      const requireLocal = process.getBuiltinModule('node:module').createRequire(params.module);
+      const { registerImageStudio } = requireLocal(params.module);
+      const { join } = process.getBuiltinModule('node:path');
+      const handlers = new Map();
+      const profile = { baseUrl: params.baseUrl, model: 'conversation-model',
+        secret: (await safeStorage.encryptStringAsync('test-key')).toString('base64') };
+      const studio = registerImageStudio((name, run) => handlers.set(name, run), join(app.getPath('userData'), 'image-agent-test'), () => null, () => profile);
+      const generate = handlers.get('image-generate');
+      const send = prompt => generate({ agent: true, chatId: 'same-chat', prompt });
+      const pending = generate({ agent: true, chatId: 'same-chat', prompt: '帮我高清这张图片', reference: params.reference });
+      if (!studio.isBusy()) throw new Error('Missing image generation lock');
+      const first = await pending;
+      if (studio.isBusy()) throw new Error('Stale image generation lock');
+      const second = await send('头发换成蓝色');
+      const cited = await generate({ agent: true, chatId: 'same-chat', prompt: '换成红色', source: { id: first.id } });
+      return [first, second, cited, await send('画一张全新的猫咪插画'), await send('有什么构图建议？先别画')];
+    }, { baseUrl: 'http://127.0.0.1:' + relay.address().port, module: path.join(root, 'desktop', 'image-studio.cjs'), reference: upload.toString('base64') });
+    assert.deepEqual([first, second, cited, fresh, chat].map(turn => [turn.status, turn.error]), Array(5).fill(['done', undefined]));
+    assert.deepEqual(first.editSource, { id: first.id, input: true });
+    assert.deepEqual(second.editSource, { id: first.id });
+    assert.deepEqual(cited.editSource, { id: first.id, input: false });
+    assert.equal(fresh.editSource, undefined);
+    assert.equal(chat.text, '可以。');
+    assert.equal(chat.ext, undefined);
+    const edits = requests.filter(request => request.url === '/v1/images/edits');
+    assert.deepEqual(edits.map(edit => edit.original), [upload, firstImage, firstImage]);
+    assert(edits.every(edit => edit.auth === 'Bearer test-key' && edit.model === 'gpt-image-2.6-flare'));
+    assert.match(edits[1].prompt, /保留未要求修改的主体.+\r?\n头发换成蓝色/u);
+    assert(!requests.some(request => request.url === '/v1/images/generations'));
+    const renders = requests.filter(request => request.tool?.type === 'image_generation');
+    assert.deepEqual(renders.map(request => request.tool.action), ['edit', 'generate']);
+    assert.equal(renders[0].payload.input[0].content[1].image_url, 'data:image/png;base64,' + firstImage.toString('base64'));
+    assert.equal(renders[1].payload.input[0].content.length, 1);
+  } finally {
+    relay.closeAllConnections();
+    await new Promise(resolve => relay.close(resolve));
+  }
+}
+
 async function main() {
   const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'inkframe-workbench-ui-'));
   const store = new Projects(path.join(profile, 'projects'), resources);
+  let queries = 0;
+  const pendingBalance = Promise.withResolvers();
+  const pendingImage = Promise.withResolvers();
+  const relay = http.createServer((req, res) => {
+    if (req.url === '/v1/responses' && req.method === 'POST') { pendingImage.resolve(); return; }
+    if (req.url !== '/v1/usage' || req.headers.authorization !== 'Bearer wallet-test') return res.writeHead(404).end();
+    queries++;
+    if (queries === 2) { pendingBalance.resolve(res); return; }
+    if (queries === 3) return res.writeHead(503).end();
+    res.end(JSON.stringify({ remaining: queries === 1 ? 10016610.03 : 42 }));
+  });
   let electron;
   try {
     let featured = await store.create('prop', '双版本道具');
@@ -56,8 +155,12 @@ async function main() {
       shell.openExternal = async url => { app.__testExternalUrls.push(url); };
     });
     await page.getByRole('heading', { name: empty.name }).waitFor();
+    assert.equal(await page.locator('html').getAttribute('data-palette'), 'mono');
+    assert.equal(await page.locator('.titlebar').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(255, 255, 255)');
+    await checkImageAgent(electron);
+    assert.equal(await page.locator('.provider-balance').count(), 0);
     await page.locator('.update-trigger').click();
-    await page.getByText('应用内更新目前仅支持 Windows 正式安装版。').waitFor();
+    await page.getByText('请在安装版中检查软件更新。').waitFor();
     await button('飞书下载页').click();
     assert.deepEqual(await electron.evaluate(({ app }) => app.__testExternalUrls), [
       'https://my.feishu.cn/wiki/M9g1wuqkTi3VcXkmBgmcQGs8n42?from=from_copylink',
@@ -77,6 +180,34 @@ async function main() {
     await button('立即重启并更新').waitFor();
     await button('稍后').click();
     assert.equal(await page.locator('.update-trigger.has-update').count(), 1);
+    await update({ state: 'mac-dmg', arch: 'arm64', version: '0.1.6' });
+    await button('下载 DMG（Apple 芯片）').waitFor();
+    assert.equal(await button('立即重启并更新').count(), 0);
+    await button('关闭').click();
+    for (let index = 0; index < 5; index++) {
+      await button('生图').click();
+      await page.locator('.titlebar .brand b').filter({ hasText: '闪帧图坊' }).waitFor();
+      assert.equal(await page.locator('.titlebar .brand b').innerText(), '闪帧图坊');
+      assert.equal(await page.locator('.drawing-model-slot').count(), 1);
+      assert.equal(await page.locator('.drawing-model-slot').evaluate(slot => slot.hidden), true);
+      assert.ok(await page.locator('.model-menu').count() <= 1);
+      await button('绘制').click();
+      await page.locator('.titlebar .brand b').filter({ hasText: '闪帧Ai画师' }).waitFor();
+      assert.equal(await page.locator('.drawing-model-slot').evaluate(slot => slot.hidden), false);
+      assert.ok(await page.locator('.model-menu').count() <= 1);
+      const modelTrigger = page.locator('.drawing-model-slot .model-trigger');
+      if (await modelTrigger.isVisible()) {
+        await modelTrigger.click();
+        const ids = await page.locator('.model-list [data-model]').evaluateAll(rows => rows.map(row => row.dataset.model));
+        assert.equal(new Set(ids).size, ids.length);
+        await page.keyboard.press('Escape');
+      }
+    }
+    await button('连接设置').click();
+    await page.getByRole('dialog').waitFor();
+    assert.equal(await button('开始绘制').count(), 0);
+    assert.equal(await button('返回生图').count(), 0);
+    await button('关闭').click();
     await electron.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(980, 680));
     const activeProject = page.locator('.project[aria-current="true"]');
     assert.match(await activeProject.innerText(), /只有参考图\s+人物/);
@@ -94,12 +225,68 @@ async function main() {
           && name.getBoundingClientRect().right <= action.getBoundingClientRect().left;
       });
       assert.equal(compact, true);
-      if (theme === 'light') await button('切换到夜间模式').click();
+      if (theme === 'light') {
+        await button('外观与主题').click();
+        assert.equal(await page.getByRole('radiogroup', { name: '主题配色' }).getByRole('radio').count(), 6);
+        await page.getByRole('radio', { name: '莓红' }).click();
+        assert.equal(await page.locator('html').getAttribute('data-palette'), 'berry');
+        await page.getByRole('radio', { name: '海盐' }).click();
+        await page.getByRole('button', { name: '深色', exact: true }).click();
+      }
     }
-    await button('切换到日间模式').click();
+    assert.equal(await page.locator('html').getAttribute('data-palette'), 'ocean');
+    const appearanceTrigger = button('外观与主题');
+    if (await appearanceTrigger.getAttribute('aria-expanded') !== 'true') await appearanceTrigger.click();
+    const oceanBackground = await page.locator('html').evaluate(element => getComputedStyle(element).getPropertyValue('--app-bg').trim());
+    await page.getByRole('radio', { name: '暖陶' }).click();
+    const clayBackground = await page.locator('html').evaluate(element => getComputedStyle(element).getPropertyValue('--app-bg').trim());
+    assert.notEqual(clayBackground, oceanBackground);
+    await page.getByRole('radio', { name: '海盐' }).click();
+    await page.getByRole('button', { name: '浅色', exact: true }).click();
+    await page.locator('html[data-theme="light"]').waitFor();
+    const lastAction = page.locator('.project-more').last();
+    await lastAction.scrollIntoViewIfNeeded();
+    const listHeight = () => page.locator('.project-list').evaluate(list => list.scrollHeight);
+    const previousListHeight = await listHeight();
+    await lastAction.click();
+    const popup = page.locator('.project-actions-popup');
+    await popup.waitFor();
+    const bounds = await popup.boundingBox();
+    const anchor = await lastAction.boundingBox();
+    assert.ok(bounds.x > anchor.x + anchor.width && bounds.y + bounds.height < await page.evaluate(() => innerHeight));
+    assert.equal(await listHeight(), previousListHeight);
+    await page.keyboard.press('Escape');
+    await popup.waitFor({ state: 'hidden' });
     const rename = button('重命名 ' + empty.name);
     await button('项目操作 ' + empty.name).click();
+    assert.ok(await page.locator('.project-actions-popup').evaluate(menu => {
+      const rect = menu.getBoundingClientRect();
+      return rect.left >= document.querySelector('.project-more[aria-expanded=true]').getBoundingClientRect().right && rect.bottom < innerHeight;
+    }));
+    await button('新建项目').click();
+    assert.equal(await button(autoRecognition ? '自动识别' : '人物').getAttribute('aria-pressed'), 'true');
+    if (process.env.INKFRAME_CAROUSEL_PREVIEW) await page.locator('.new-project-modal').screenshot({ path: process.env.INKFRAME_CAROUSEL_PREVIEW, animations: 'disabled' });
+    await button('上一个类型').click();
+    assert.equal(await button(autoRecognition ? '人物' : '道具').getAttribute('aria-pressed'), 'true');
+    await button('下一个类型').click();
+    await page.keyboard.press('ArrowRight');
+    assert.equal(await button('头像/部件').getAttribute('aria-pressed'), 'true');
+    await button('关闭切换音效').click();
+    await button('道具').click();
+    await button('关闭').click();
+    await page.reload();
+    await button('新建项目').click();
+    assert.equal(await button('道具').getAttribute('aria-pressed'), 'true');
+    await button('开启切换音效').waitFor();
+    await button('关闭').click();
+    await button('项目操作 ' + empty.name).click();
     await rename.click();
+    await page.getByRole('textbox', { name: '项目名称' }).fill('长项目名称'.repeat(12));
+    assert.ok(await page.locator('.project-list').evaluate(list => {
+      const row = list.querySelector('.project-rename');
+      return list.scrollWidth <= list.clientWidth && row.scrollWidth <= row.clientWidth &&
+        row.lastElementChild.getBoundingClientRect().right <= list.getBoundingClientRect().right;
+    }));
     await page.getByRole('textbox', { name: '项目名称' }).press('Escape');
     await activeProject.waitFor();
     await electron.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1440, 900));
@@ -114,7 +301,7 @@ async function main() {
     await card(featured.name).locator('img').evaluate(img => img.decode());
     assert.match(await card(featured.name).innerText(), /2 个版本/);
     await card(featured.name).click();
-    await page.getByText('v1 · 定稿', { exact: true }).waitFor();
+    await page.locator('.version-tag').filter({ hasText: /^v2$/ }).waitFor();
     for (const version of featured.versions) {
       const group = page.locator('.history-group').filter({ has: page.locator('.history-heading b', { hasText: 'V' + version.number }) });
       const toggle = group.locator('.history-heading');
@@ -247,7 +434,13 @@ async function main() {
     assert.ok(rendering.colorDifference / rendering.visible / 3 < 1, JSON.stringify(rendering));
     console.log('Verified Animate SVG export against the original in Chromium:', rendering);
 
-    await electron.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 0 }); });
+    await electron.evaluate(({ dialog }) => {
+      globalThis.trashDialogs = [];
+      dialog.showMessageBox = async (_, options) => {
+        globalThis.trashDialogs.push(options.title ?? options.message);
+        return { response: 0 };
+      };
+    });
     await electron.evaluate(({ app }, id) => {
       const fs = process.getBuiltinModule('node:fs/promises');
       const path = process.getBuiltinModule('node:path');
@@ -270,6 +463,7 @@ async function main() {
     await button('项目操作 ' + featured.name).click();
     await button('移除项目 ' + featured.name).click();
     await button('全部作品 ' + (total - 1)).waitFor();
+    assert.deepEqual(await electron.evaluate(() => globalThis.trashDialogs), []);
     await button('回收站').click();
     await trash.getByText(featured.name).waitFor();
     await trash.getByText(/2 个版本 · 删除于/).waitFor();
@@ -300,8 +494,16 @@ async function main() {
         .map(values => new ClipboardItem(Object.fromEntries(values)));
       await clipboard.write([new ClipboardItem({ 'image/png': new Blob([Buffer.from(image, 'base64')], { type: 'image/png' }) })]);
     }, png);
+    await button('导入').click();
     await button('粘贴图片').click();
-    await page.getByText('粘贴图片.png', { exact: true }).waitFor();
+    async function checkPastedReference(name) {
+      await page.waitForFunction(async ({ id, name }) => {
+        const projects = await window.workbench.projects();
+        return projects.find(project => project.id === id)?.reference?.name === name;
+      }, { id: empty.id, name });
+      await page.locator('.artboard img[alt="参考图"]').evaluate(img => img.decode());
+    }
+    await checkPastedReference('粘贴图片.png');
     const first = (await store.get(empty.id)).reference.file;
     await page.locator('.artboard').click();
     await page.keyboard.press(process.platform === 'darwin' ? 'Meta+v' : 'Control+v');
@@ -313,8 +515,9 @@ async function main() {
     await electron.evaluate(async ({ clipboard, ClipboardItem }, fileUrl) => {
       await clipboard.write([new ClipboardItem({ 'text/uri-list': fileUrl })]);
     }, pathToFileURL(reference).href);
+    await button('导入').click();
     await button('粘贴图片').click();
-    await page.getByText('orange-reference.png', { exact: true }).waitFor();
+    await checkPastedReference('orange-reference.png');
     await activeProject.locator('.project-icon.artwork').evaluate(img => img.decode());
 
     await button('项目操作 ' + empty.name).click();
@@ -322,17 +525,58 @@ async function main() {
     await button('回收站').click();
     await button('永久删除 ' + empty.name).click();
     await trash.getByText('回收站为空').waitFor();
+    assert.deepEqual(await electron.evaluate(() => globalThis.trashDialogs), ['替换项目参考图？', '替换项目参考图？', '永久删除项目']);
     assert.equal((await store.listTrash()).length, 0);
     assert.deepEqual(errors, []);
+    const secret = await electron.evaluate(async ({ safeStorage }) => (await safeStorage.encryptStringAsync('wallet-test')).toString('base64'));
     await electron.close();
+    await new Promise(resolve => relay.listen(0, '127.0.0.1', resolve));
+    const baseUrl = 'http://127.0.0.1:' + relay.address().port + '/';
+    await fs.writeFile(path.join(profile, 'settings.json'), JSON.stringify({ provider: 'custom',
+      providers: { custom: { kind: 'custom', baseUrl, model: 'test', secret } } }));
     electron = await _electron.launch({ args: [root, '--user-data-dir=' + profile] });
     const reopened = await electron.firstWindow();
     const gallery = reopened.getByRole('button', { name: '全部作品 ' + total, exact: true });
     await gallery.waitFor();
+    assert.equal(await reopened.locator('html').getAttribute('data-palette'), 'ocean');
     assert.equal(await gallery.getAttribute('aria-expanded'), 'false');
     assert.equal(await reopened.locator('.finished-card').count(), 0);
+    await electron.evaluate(({ app, shell }) => {
+      app.__testExternalUrls = [];
+      shell.openExternal = async url => { app.__testExternalUrls.push(url); };
+    });
+    const wallet = reopened.locator('.provider-balance');
+    const refresh = wallet.getByRole('button', { name: '刷新余额' });
+    await wallet.getByText('10,016,610.03').waitFor();
+    if (process.env.INKFRAME_BALANCE_SCREENSHOT) await wallet.screenshot({ path: process.env.INKFRAME_BALANCE_SCREENSHOT });
+    await refresh.click();
+    await wallet.locator('.connection-spinner').waitFor();
+    assert.ok(await refresh.isDisabled());
+    await refresh.evaluate(button => button.click());
+    assert.equal(await wallet.innerText(), '10,016,610.03');
+    const response = await pendingBalance.promise;
+    assert.equal(queries, 2);
+    response.end(JSON.stringify({ remaining: 980 }));
+    await wallet.getByText('980.00').waitFor();
+    await refresh.click();
+    await wallet.getByTitle('余额查询失败，点击重试').waitFor();
+    await refresh.click();
+    await wallet.getByText('42.00').waitFor();
+    await wallet.locator('.provider-balance-value').click();
+    assert.deepEqual(await electron.evaluate(({ app }) => app.__testExternalUrls), [baseUrl]);
+    assert.equal(queries, 4);
+    console.log('Verified wallet refresh, duplicate click guard, error recovery and relay link.');
+    const generating = reopened.evaluate(() => window.workbench['image-generate']({ chatId: 'update', prompt: 'test' }));
+    await Promise.race([pendingImage.promise, generating.then(result => assert.fail(JSON.stringify(result)))]);
+    const install = () => reopened.evaluate(() => window.workbench['update-install']({}));
+    await assert.rejects(install, /正在生图/);
+    await reopened.evaluate(() => window.workbench['image-stop']());
+    assert.equal((await generating).status, 'stopped');
+    await assert.rejects(install, /更新包尚未下载完成/);
+    console.log('Verified update install is blocked during generation and unlocked after stopping.');
     console.log('Verified default collapsed gallery after restart, project covers, lazy loading, SVG picking, trash and file-lock recovery, and image paste.');
   } finally {
+    if (relay.listening) { relay.close(); relay.closeAllConnections(); }
     await electron?.evaluate(async ({ clipboard }) => {
       const saved = globalThis.inkframeTestClipboard;
       if (saved?.length) await clipboard.write(saved);

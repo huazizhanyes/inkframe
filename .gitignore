@@ -11,3 +11,4 @@ resources/codex-cli/
 *.pem
 *.p12
 *.pfx
+demo

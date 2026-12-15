@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Check, ChevronRight, CircleAlert, CircleCheck, CircleDashed, Download, GitBranch, Pause, Play, WifiOff } from 'lucide-react';
+import { Check, ChevronRight, CircleAlert, CircleCheck, CircleDashed, Clock3, Download, FileCheck2, FilePenLine, GitBranch, Pause, Play, WifiOff, X } from 'lucide-react';
+import { modelLabel } from './settings.jsx';
+import { effortLabels } from '../desktop/reasoning.cjs';
 
 const time = date => new Date(date).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
 const viewNames = { full: '全图对照', crop: '局部截图', layers: '图层截图', pose: '姿态截图' };
@@ -9,7 +11,7 @@ export function versionGroups(versions, history, active, retry, legacyDraft) {
   if (active) groups.set(active.id, active);
   if (legacyDraft && retry && !retry.historyId && !active) {
     groups.set('recovery', { id: 'recovery', number: Math.max(0, ...versions.map(v => v.number)) + 1,
-      parent: retry.version, prompt: retry.prompt, steps: [{ label: '中断草稿', legacy: true }] });
+      parent: retry.version, prompt: retry.prompt, model: retry.model, steps: [{ label: '中断草稿', legacy: true }] });
   }
   for (const version of versions) {
     const id = version.historyId ?? version.id;
@@ -19,30 +21,41 @@ export function versionGroups(versions, history, active, retry, legacyDraft) {
     const final = { ...steps[index], draftLabel: steps[index]?.label, draftDate: steps[index]?.date, label: '成品', date: version.date, version: version.id };
     if (index >= 0) steps.splice(index, 1);
     steps.push(final);
-    groups.set(id, { ...stored, id, number: version.number, parent: version.parent, version, steps });
+    groups.set(id, { ...stored, id, number: version.number, parent: version.parent, model: version.model ?? stored?.model, version, steps });
   }
   return [...groups.values()].sort((a, b) => b.number - a.number);
 }
 
-export function VersionHistory({ groups, activeId, finalId, selected, pausedId, locked, saving, select, download }) {
+export function VersionHistory({ groups, activeId, selected, pausedId, locked, saving, select, download }) {
   const [open, setOpen] = useState({});
   return <div className="history-tree">{groups.map(group => {
     const active = group.id === activeId;
     const expanded = open[group.id] ?? (active || group === groups[0]);
     const parent = groups.find(item => item.version && item.version.id === group.parent);
     const label = group.prompt || group.version?.prompt || group.version?.label || (parent ? '修改版' : '首次绘制');
-    return <section key={group.id} className="history-group">
-      <button className="history-heading" aria-expanded={expanded} title={label}
+    const current = selected.startsWith(group.id + '/');
+    const status = group.version ? '已完成' : active ? '绘制中' : group.id === pausedId ? '已暂停' : '未完成';
+    const Status = group.version ? CircleCheck : group.id === pausedId ? Pause : CircleDashed;
+    return <section key={group.id} className={'history-group' + (active ? ' live' : current ? ' current' : '')}>
+      <button className="history-heading" aria-expanded={expanded} title={label + ' · ' + group.steps.length + ' 份稿件'}
         onClick={() => setOpen(previous => ({ ...previous, [group.id]: !expanded }))}>
-        <ChevronRight size={13}/><b>V{group.number}</b><span>{label}</span>
+        <b>V{group.number}</b><span className="history-label">{label}</span><ChevronRight className="history-toggle" size={14}/>
+        <span className="history-caption">
+          <span className="history-state">{active ? <i className="drawing-spinner"/> : <Status size={12}/>}{status}</span>
+          {parent && <span className="history-parent" title={'基于 V' + parent.number}><GitBranch size={11}/>V{parent.number}</span>}
+          {group.model && <span className="history-model" title={group.model}>{modelLabel({ id: group.model })}</span>}
+        </span>
       </button>
-      <div className="history-caption">{parent && <span><GitBranch size={11}/>V{parent.number}</span>}
-        <span>{group.version ? group.version.id === finalId ? '已定稿' : '已完成' : active ? '绘制中' : group.id === pausedId ? '已暂停' : '未完成'}</span>
-        <span>{group.steps.length} 份稿件</span></div>
       {expanded && <div className="history-steps">{group.steps.map(step => {
         const key = step.version || step.hash || 'recovery';
-        return <div key={key} className={'history-step' + (selected === group.id + '/' + key ? ' selected' : '')}>
-          <button disabled={locked} title={step.draftLabel && step.draftLabel + '已确认为成品'} onClick={() => select(group, step)}><i/>{step.label}</button>
+        const chosen = selected === group.id + '/' + key;
+        const Icon = step.version ? FileCheck2 : FilePenLine;
+        const title = [step.draftLabel ? step.draftLabel + '已确认为成品' : step.label, step.model ?? group.model,
+          step.date && new Date(step.date).toLocaleString('zh-CN')].filter(Boolean).join(' · ');
+        return <div key={key} className={'history-step' + (chosen ? ' selected' : '')}>
+          <button disabled={locked} aria-label={step.label} aria-current={chosen || undefined} title={title} onClick={() => select(group, step)}>
+            <Icon size={14}/><span>{step.label}</span>{step.date && <time aria-hidden="true">{time(step.date)}</time>}
+          </button>
           <button aria-label={step.version ? '另存 v' + group.number + ' 原始 SVG' : '下载 V' + group.number + ' ' + step.label + ' SVG'}
             title={'下载' + step.label + ' SVG'} disabled={saving} onClick={() => download(group, step)}><Download size={14}/></button>
         </div>;
@@ -63,9 +76,14 @@ function SavedSteps({ steps }) {
 
 export function DrawingTimeline({ group, task, checkpoint, reference }) {
   const steps = group?.steps ?? [];
+  const model = task?.model ?? group?.model ?? checkpoint?.model;
+  const next = task?.resumeSelection;
+  const record = model && <div className="timeline-model">绘制模型：{model}
+    {next && (next.model !== model || next.effort !== task.effort) && <div>下次请求：{modelLabel({ id: next.model })} · {effortLabels[next.effort]}</div>}
+  </div>;
   const phase = task?.phase ?? checkpoint?.phase;
   const metrics = task?.phaseMs ?? checkpoint?.phaseMs ?? group?.version?.phaseMs;
-  if (!phase && !metrics) return <div className="drawing-timeline"><SavedSteps steps={steps}/></div>;
+  if (!phase && !metrics) return <div className="drawing-timeline">{record}<SavedSteps steps={steps}/></div>;
 
   const drafts = steps.filter(step => !step.version || step.draftLabel);
   const reviewed = reviewPhases.some(key => key === phase || Object.hasOwn(metrics ?? {}, key)) || steps.some(step => step.reviews?.length);
@@ -79,7 +97,7 @@ export function DrawingTimeline({ group, task, checkpoint, reference }) {
     { title: '对照与修订', detail: reviews ? '已记录 ' + reviews + ' 轮对照' : '与参考图核对细节', optional: !reference && !reviewed && !final?.review },
     { title: '校验并保存成品', detail: final ? 'V' + group.number + ' 已保存' : '检查 SVG 并写入版本记录' },
   ];
-  return <div className="drawing-timeline">{stages.map((stage, index) => {
+  return <div className="drawing-timeline">{record}{stages.map((stage, index) => {
     if (stage.optional) return null;
     const current = index === active && !final;
     const skipped = index === 2 && active > 2 && !stage.saved?.length && !Object.hasOwn(metrics ?? {}, 'drafting')
@@ -108,16 +126,19 @@ export function ConnectionFooter({ task, recovery, canStop, stop, resume, resume
   const busy = !!task?.phase;
   const paused = !busy && !!(recovery || task?.error);
   const error = paused && recovery?.reason !== 'interrupted' && (task?.error || recovery?.message || '绘制失败');
-  const state = waiting ? 'waiting' : busy ? 'running' : error ? 'error' : paused ? 'paused' : hasVersion ? 'finished' : 'idle';
-  const Icon = { waiting: WifiOff, error: CircleAlert, paused: Pause, finished: CircleCheck, idle: CircleDashed }[state];
-  const title = { waiting: '正在重连', running: '绘制中', error: '已暂停', paused: '已暂停', finished: '绘制完成', idle: hasProject ? '待绘制' : '等待选择项目' }[state];
+  const queued = task?.phase === 'queued';
+  const planning = task?.phase === 'planning';
+  const state = queued ? 'queued' : planning ? 'planning' : waiting ? 'waiting' : busy ? 'running' : error ? 'error' : paused ? 'paused' : hasVersion ? 'finished' : 'idle';
+  const Icon = { queued: Clock3, waiting: WifiOff, error: CircleAlert, paused: Pause, finished: CircleCheck, idle: CircleDashed }[state];
+  const title = { queued: '排队中…', planning: '识别中', waiting: '正在重连', running: '绘制中', error: '已暂停', paused: '已暂停', finished: '绘制完成', idle: hasProject ? '待绘制' : '等待选择项目' }[state];
   const detail = waiting ? seconds > 0 ? seconds + ' 秒后重试' : '正在恢复绘制连接' : error || (paused ? resumeHint : '');
   return <footer className={'drawing-connection ' + state} aria-label="绘制状态">
     <span className="status-symbol" aria-hidden="true">{Icon ? <Icon size={16}/> : <i className="drawing-spinner"/>}</span>
     <div className="status-copy" role="status"><b>{title}</b>{detail && <small className={error ? 'draft-error' : ''}>{detail}</small>}</div>
     <div className="status-actions">
       {waiting && !!task.nextRetryAt && <button className="button" onClick={check}>立即检查</button>}
-      {busy && <button className="button" disabled={!canStop} onClick={stop} aria-label="暂停生成"><Pause size={13}/>暂停</button>}
+      {queued && <button className="button" onClick={stop}><X size={13}/>取消排队</button>}
+      {busy && !queued && !planning && <button className="button" disabled={!canStop} onClick={stop} aria-label="暂停生成"><Pause size={13}/>暂停</button>}
       {paused && recovery && <button className="button" disabled={resumeDisabled} aria-label="继续" onClick={resume}><Play size={13}/>继续</button>}
     </div>
   </footer>;

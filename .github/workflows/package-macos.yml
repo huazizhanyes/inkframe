@@ -34,6 +34,7 @@ jobs:
       RELEASE_TAG: ${{ inputs.tag }}
       TARGET_ARCH: ${{ matrix.arch }}
       AD_HOC: ${{ inputs.ad-hoc }}
+      INKFRAME_MAC_UPDATE_URL: ${{ vars.INKFRAME_MAC_UPDATE_URL }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -189,3 +190,32 @@ jobs:
           curl --fail-with-body --silent --show-error \
             -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
             --data-binary "@dist/$filename" "$upload_url?name=$filename"
+
+  mac-update-manifest:
+    needs: package
+    if: ${{ vars.INKFRAME_MAC_UPDATE_URL != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Inkframe-macOS-*
+          merge-multiple: true
+          path: dist
+      - name: Generate shared OSS manifest
+        run: |
+          version="${RELEASE_TAG#v}"
+          node scripts/mac-update-manifest.cjs "$version" "dist/Inkframe-$version-macOS-arm64.dmg" "dist/Inkframe-$version-macOS-x64.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Inkframe-OSS-manifest
+          path: dist/latest-mac.yml
+          if-no-files-found: error

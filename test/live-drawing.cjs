@@ -72,12 +72,41 @@ async function main() {
       }, path.join(root, 'desktop', 'codex.cjs'));
     }
     const selector = button('Codex 模型与推理');
-    await page.getByRole('button', { name: '开始绘制', exact: true }).waitFor({ timeout: 90000 });
+    const start = button(type === 'auto' ? '识别并绘制' : '开始绘制');
+    const model = process.env.INKFRAME_TEST_MODEL || profile.model;
+    if ((await page.evaluate(() => window.workbench.status())).state !== 'ready') {
+      const result = await page.evaluate(id => window.workbench.verify(id), model);
+      assert.equal(result.state, 'ready', result.error);
+      await page.reload();
+    }
+    await start.waitFor({ timeout: 90000 });
     await selector.click();
     await page.getByRole('menu', { name: '选择 Codex 模型' })
-      .locator('[data-model=' + JSON.stringify(profile.model) + ']').click();
+      .locator('[data-model=' + JSON.stringify(model) + ']').click();
     await page.getByRole('menuitemradio', { name: '高', exact: true }).click();
     assert.equal(await selector.locator('.model-trigger-effort').innerText(), '高');
+    const panel = page.locator('.first-draft');
+    assert.equal(await panel.locator('select').count(), 0);
+    if (process.env.INKFRAME_DRAFT_SCREENSHOT) await panel.screenshot({ path: process.env.INKFRAME_DRAFT_SCREENSHOT, animations:'disabled' });
+    if (process.env.INKFRAME_TEST_PLAN_ONLY === '1') {
+      for (const label of ['头像/部件', '人物', '表情', '道具', '场景', '原图精绘']) {
+        await button('首稿：' + label).click();
+        await button('开始绘制').waitFor();
+        assert.equal(await button('首稿：' + label).getAttribute('aria-pressed'), 'true');
+        if (label === '道具' && process.env.INKFRAME_PROP_SCREENSHOT) {
+          await panel.screenshot({ path: process.env.INKFRAME_PROP_SCREENSHOT, animations:'disabled' });
+        }
+      }
+      await button('首稿：自动识别').click();
+      await button('识别并绘制').waitFor();
+      const before = Date.now();
+      const { plan } = await page.evaluate(args => window.workbench['drawing-plan'](args),
+        { id: project.id, model, file: project.reference.file, prompt: '' });
+      console.log({ model, ms: Date.now() - before, target: plan.target, quality: plan.quality, reason: plan.reason });
+      if (process.env.INKFRAME_EXPECT_TARGET) assert.equal(plan.target, process.env.INKFRAME_EXPECT_TARGET);
+      assert.ok(['fast', 'standard', 'animation'].includes(plan.quality));
+      return;
+    }
     await page.evaluate(id => {
       const api = window.workbench;
       window.liveChimes = [];
@@ -116,7 +145,7 @@ async function main() {
     const toggle = gallery.getByRole('button', { name: '全部作品 0', exact: true });
     assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
     await toggle.click();
-    await button('开始绘制').click();
+    await start.click();
     if (testRestart) {
       const pending = await waitForProject(store, project.id, current => current.drawingRetry?.turn);
       assert.equal(pending.drawingRetry.autoResume, true);
@@ -230,6 +259,8 @@ async function main() {
     const finished = await store.get(project.id);
     const version = finished.versions[0];
     assert(version);
+    assert.equal(version.model, model);
+    assert.equal(!!finished.drawingPlan, type === 'auto');
     assert.equal(version.effort, 'high');
     const view = await store.view(finished, version.id);
     assert.equal(version.review?.svgHash, hash(view.svg));

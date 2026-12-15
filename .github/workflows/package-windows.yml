@@ -1,0 +1,89 @@
+name: Package Windows release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release version tag (for example v1.0.1)
+        required: true
+        type: string
+      release-id:
+        description: Optional GitHub draft release ID
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      INKFRAME_UPDATE_URL: ${{ vars.INKFRAME_UPDATE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: Check version and install
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($env:RELEASE_TAG -ne "v$version") { throw 'Unexpected release tag' }
+          npm ci
+      - run: npm test
+      - name: Stage verified Windows x64 Codex CLI
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'codex-win.tgz'
+          $stage = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'codex-win')
+          Invoke-WebRequest 'https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-win32-x64.tgz' -OutFile $archive
+          $digest = [Convert]::ToBase64String([Convert]::FromHexString((Get-FileHash $archive -Algorithm SHA512).Hash))
+          if ($digest -cne '48pULjlTwpBZ/TfbOnpnmloHaTQAYELbaiKHEX7qmrtLFIcnPigaNN3omyetPdAuvrRXrmNFRlKfvQme19ZmRA==') { throw 'CLI checksum mismatch' }
+          tar -xf $archive -C $stage.FullName
+          if ($LASTEXITCODE) { throw 'Could not extract CLI' }
+          $cli = 'resources/codex-cli'
+          Copy-Item (Join-Path $stage.FullName 'package/vendor/x86_64-pc-windows-msvc') $cli -Recurse
+          Copy-Item (Join-Path $stage.FullName 'package/README.md') $cli
+          Invoke-WebRequest 'https://raw.githubusercontent.com/openai/codex/3d86e43b075adeba2193ec5c22ac92f55afd82e6/LICENSE' -OutFile "$cli/LICENSE"
+          if ((Get-FileHash "$cli/LICENSE").Hash -ne 'd17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc') { throw 'CLI license checksum mismatch' }
+      - name: Build x64 NSIS installer
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          npm run package -- --x64 "--config.win.artifactName=Inkframe-$version-Windows-x64.exe"
+      - name: Verify packaged files
+        run: |
+          $bundle = 'dist/win-unpacked/resources/workbench'
+          if ((& "$bundle/codex-cli/bin/codex.exe" --version) -ne 'codex-cli 0.172.0') { throw 'Incorrect bundled CLI' }
+          foreach ($kind in 'character','head','redraw','faithful','scene','prop') {
+            if (!(Test-Path "$bundle/skills/layered-svg-$kind/SKILL.md")) { throw "Missing skill: $kind" }
+          }
+          Get-FileHash dist/Inkframe-*-Windows-x64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Inkframe-Windows-x64
+          path: |
+            dist/Inkframe-*-Windows-x64.exe
+            dist/*.blockmap
+            dist/latest.yml
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Upload to draft release
+        if: ${{ inputs.release-id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.release-id }}
+        shell: bash
+        run: |
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]
+          upload_url=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
+            --jq '. | select(.draft and .tag_name == env.RELEASE_TAG) | .upload_url | split("{")[0]')
+          test -n "$upload_url"
+          filename="Inkframe-${RELEASE_TAG#v}-Windows-x64.exe"
+          curl --fail-with-body --silent --show-error \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
+            --data-binary "@dist/$filename" "$upload_url?name=$filename"

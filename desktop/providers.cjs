@@ -1,6 +1,6 @@
 const path = require('node:path');
 const fs = require('node:fs/promises');
-const { Codex } = require('./codex.cjs');
+const { Codex, isAstra63 } = require('./codex.cjs');
 
 const recommendedUrl = 'https://sub2api.hzzy.top/';
 const keyEnv = 'INKFRAME_PROVIDER_KEY';
@@ -51,6 +51,7 @@ async function validateProvider(server, runtime, image, model) {
   const cwd = await fs.mkdtemp(path.join(runtime, 'verify-'));
   try {
     await server.ready;
+    if (isAstra63(model)) await server.models();
     const { thread } = await server.request('thread/start', {
       cwd, model, sandbox: 'read-only', approvalPolicy: 'never', ephemeral: true,
     });

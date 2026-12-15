@@ -11,6 +11,39 @@ const { pipeline } = require('node:stream/promises');
 const { name, productName, version } = require('../package.json');
 
 const execute = promisify(execFile);
+const isAstra63 = id => /^(?:gpt-)?6\.3-astra$/i.test(id);
+const astraEfforts = ['low', 'medium', 'high', 'xhigh'];
+
+// Some relay catalogs publish a generic text-only, effort=none placeholder.
+// Codex filters images using its own catalog before the request reaches the relay.
+function fixAstra(model) {
+  if (!isAstra63(model.id)) return model;
+  const supported = model.efforts?.some(e => astraEfforts.includes(e));
+  return { ...model, image: true, efforts: supported ? model.efforts : astraEfforts };
+}
+
+async function imageCatalog(cwd, home, load) {
+  const cached = await fs.readFile(path.join(home, 'models_cache.json'), 'utf8').then(JSON.parse).catch(() => null);
+  const models = Array.isArray(cached?.models) && cached.models.some(m => isAstra63(m?.slug)) ? cached.models : await load();
+  const astra = models.filter(m => isAstra63(m?.slug));
+  if (!astra.length) return null;
+  for (const item of astra) {
+    item.input_modalities = ['text', 'image'];
+    if (!item.supported_reasoning_levels?.some(level => astraEfforts.includes(level.effort))) {
+      item.supported_reasoning_levels = astraEfforts.map(effort => ({ effort, description: effort }));
+      item.default_reasoning_level = 'low';
+    }
+  }
+  const data = JSON.stringify({ models });
+  const file = path.join(cwd, 'drawing-models-' + createHash('sha256').update(data).digest('hex').slice(0, 16) + '.json');
+  if (await fs.readFile(file, 'utf8').catch(() => null) === data) return file;
+  const temp = file + '.' + randomUUID() + '.tmp';
+  try {
+    await fs.writeFile(temp, data, { mode: 0o600 });
+    await fs.rename(temp, file);
+  } finally { await fs.rm(temp, { force: true }).catch(() => {}); }
+  return file;
+}
 const cliVersion = '0.172.0';
 const windowsPackages = {
   x64: '48pULjlTwpBZ/TfbOnpnmloHaTQAYELbaiKHEX7qmrtLFIcnPigaNN3omyetPdAuvrRXrmNFRlKfvQme19ZmRA==',
@@ -123,6 +156,14 @@ async function installCli(runtime, progress) {
 class Codex extends EventEmitter {
   constructor(file, cwd, prefix = [], env = process.env) {
     super();
+    this.cwd = cwd;
+    this.home = env.CODEX_HOME || path.join(require('node:os').homedir(), '.codex');
+    this.loadModels = async () => {
+      const { stdout } = await execute(file, [...prefix, 'debug', 'models'], {
+        cwd, env, windowsHide: true, timeout: 12000, maxBuffer: 8 * 1024 * 1024,
+      });
+      return JSON.parse(stdout).models;
+    };
     this.pending = new Map();
     this.sequence = 0;
     this.child = spawn(file, [...prefix, 'app-server', '--listen', 'stdio://'], {
@@ -146,6 +187,9 @@ class Codex extends EventEmitter {
 
   request(method, params, timeout = 30000) {
     if (this.closed) return Promise.reject(this.closed);
+    if ((method === 'thread/start' || method === 'thread/resume') && this.catalogPath) {
+      params = { ...params, config: { ...params.config, model_catalog_json: this.catalogPath } };
+    }
     const id = ++this.sequence;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -206,6 +250,19 @@ class Codex extends EventEmitter {
     this.emit('disconnect', error);
   }
 
+  // Unlike model/list, debug models asks the CLI to refresh its catalog.
+  // Use only for a local connection, never for a relay with a separate home.
+  async refreshModels() {
+    const models = (await this.loadModels())
+      .filter(item => item.visibility === 'list' && typeof item.slug === 'string' && item.slug)
+      .map(item => ({ id: item.slug, name: item.display_name || item.slug,
+        image: !item.input_modalities || item.input_modalities.includes('image'),
+        efforts: item.supported_reasoning_levels?.map(level => level.effort).filter(Boolean),
+      }));
+    if (!models.length) throw new Error('Codex 没有返回可用模型。');
+    return models;
+  }
+
   async models() {
     let cursor = null;
     const models = new Map();
@@ -225,7 +282,11 @@ class Codex extends EventEmitter {
       }
       cursor = page.nextCursor;
     } while (cursor);
-    return [...models.values()];
+    const list = [...models.values()];
+    if (list.some(m => isAstra63(m.id) && (!m.image || fixAstra(m).efforts !== m.efforts))) {
+      this.catalogPath = await imageCatalog(this.cwd, this.home, this.loadModels).catch(() => null);
+    } else this.catalogPath = null;
+    return list.map(fixAstra);
   }
 
   stop() {
@@ -235,4 +296,4 @@ class Codex extends EventEmitter {
   }
 }
 
-module.exports = { Codex, installCli, locateCli };
+module.exports = { Codex, installCli, locateCli, fixAstra, isAstra63 };

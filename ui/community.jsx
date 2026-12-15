@@ -26,30 +26,22 @@ export function CommunityDialog({ close }) {
     onKeyDown={event => { if (event.key === 'Escape') close(); }}>
     <div className="modal-title">
       <h2 id="community-title">许愿池</h2>
-      <button className="icon-btn" type="button" title="关闭" aria-label="关闭" autoFocus onClick={close}><X size={16}/></button>
+      <button className="icon-btn" type="button" title="关闭" aria-label="关闭" autoFocus onClick={close}><X size={16} aria-hidden="true"/></button>
     </div>
-    <div className="community-grid">
-      <section className="community-panel" aria-labelledby="appreciation-title">
-        <h3 id="appreciation-title">微信赞赏</h3>
-        <div className="community-qr">
-          <img src="./appreciation-qr.jpg" alt="微信赞赏码"/>
-        </div>
-      </section>
-      <section className="community-panel" aria-labelledby="group-title">
-        <h3 id="group-title">加入交流群</h3>
-        <div className="community-qr" aria-busy={!image && !error}>
-          {image ? <img src={image} alt="闪帧 Ai 交流群二维码" onError={() => { setImage(''); setError('暂时无法加载群二维码'); }}/>
-            : <div className="community-placeholder" role={error ? 'alert' : 'status'}>
-              <QrCode size={32} aria-hidden="true"/>
-              <span>{error || '正在获取群二维码…'}</span>
-            </div>}
-        </div>
-        <div className="community-footer">
-          <button className="button" type="button" onClick={refresh} disabled={!image && !error}>
-            <RefreshCw size={13}/>{error ? '重试' : '刷新二维码'}
-          </button>
-        </div>
-      </section>
-    </div>
+    <section className="community-panel" aria-labelledby="group-title">
+      <h3 id="group-title">加入交流群</h3>
+      <div className="community-qr" aria-busy={!image && !error}>
+        {image ? <img src={image} alt="闪帧 Ai 交流群二维码" onError={() => { setImage(''); setError('暂时无法加载群二维码'); }}/>
+          : <div className="community-placeholder" role={error ? 'alert' : 'status'}>
+            <QrCode size={32} aria-hidden="true"/>
+            <span>{error || '正在获取群二维码…'}</span>
+          </div>}
+      </div>
+      <div className="community-footer">
+        <button className="button" type="button" onClick={refresh} disabled={!image && !error}>
+          <RefreshCw size={13} aria-hidden="true"/>{error ? '重试' : '刷新二维码'}
+        </button>
+      </div>
+    </section>
   </section>;
 }

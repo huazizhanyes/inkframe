@@ -259,10 +259,11 @@ function svg11(root, viewBox, fixedSize) {
 function normalizePaths(root, viewBox, fixedSize) {
   const [width, height] = fixedSize === false ? viewBox.slice(2) : exportDimensions(root, viewBox);
   const viewportScale = Math.max(1, width / viewBox[2], height / viewBox[3]);
-  const stack = [{ node: root, scale: viewportScale, label: '' }];
+  // Definitions may be reused at unknown scales (e.g. pattern coordinates).
+  const stack = [{ node: root, scale: viewportScale, reusable: false, label: '' }];
   let pathBytes = 0;
   while (stack.length) {
-    const { node, scale, label } = stack.pop();
+    const { node, scale, label, reusable } = stack.pop();
     const name = node.localName;
     const transform = node.getAttribute('transform');
     let localScale = scale;
@@ -275,7 +276,7 @@ function normalizePaths(root, viewBox, fixedSize) {
     if (name === 'path' || pathShapes.has(name)) {
       try {
         if (!Number.isFinite(localScale)) throw new Error('图形变换超出有效范围。');
-        const data = cubicPath(pathData(node), .05 / Math.max(1, localScale));
+        const data = cubicPath(pathData(node), .05 / Math.max(1, localScale), !reusable);
         pathBytes += Buffer.byteLength(data);
         if (pathBytes > svgLimit) throw new Error('转换后的路径数据超过 8 MB。');
         if (data && name !== 'path') {
@@ -304,7 +305,10 @@ function svgExport(info, layer, fixedSize) {
   const copy = selected.root.cloneNode(true);
   validateExportReferences(copy, info.root);
   for (const node of Array.from(copy.getElementsByTagNameNS(svgNs, 'path'))) {
-    try { absolutePath(node.getAttribute('d') ?? ''); }
+    try {
+      const path = absolutePath(node.getAttribute('d') ?? '', true);
+      if (path.err) node.setAttribute('d', path.toString());
+    }
     catch (error) { throw new Error('SVG 导出遇到无效路径。' + error.message, { cause: error }); }
   }
   svg11(copy, info.viewBox, fixedSize);
@@ -356,9 +360,7 @@ function animateSvg(info, layer, fixedSize) {
   }
 
   function expand(use, chain) {
-    if (use.parentNode?.localName === 'clipPath') {
-      throw new Error('Animate 兼容导出暂不支持裁切路径中的图形引用。');
-    }
+    const clipping = use.parentNode?.localName === 'clipPath';
     const href = use.getAttribute('href') ?? use.getAttributeNS(xlinkNs, 'href');
     const id = href?.trim().slice(1);
     const target = definitions.get(id);
@@ -369,6 +371,9 @@ function animateSvg(info, layer, fixedSize) {
     }
     if (!targets.has(target.localName)) throw new Error('Animate 兼容导出无法展开图形引用 #' + id + '。');
     if (chain.includes(id)) throw new Error('Animate 兼容导出遇到循环图形引用。');
+    if (clipping && (!shapes.has(target.localName) || target.localName === 'use')) {
+      throw new Error('Animate 兼容导出的裁切路径只能直接引用基本图形或文字。');
+    }
     if (chain.length >= 32 || ++references > 4096) throw new Error('Animate 兼容导出的图形引用过多。');
     if (!sizes.has(id)) sizes.set(id, Buffer.byteLength(serializer.serializeToString(target)));
     clonedBytes += sizes.get(id);
@@ -409,6 +414,22 @@ function animateSvg(info, layer, fixedSize) {
       const transform = wrapper.getAttribute('transform')?.trim();
       const translate = 'translate(' + offset.join(' ') + ')';
       wrapper.setAttribute('transform', transform && transform !== 'none' ? transform + ' ' + translate : translate);
+    }
+    // A clipPath needs a direct silhouette, not the usual <g> instance wrapper.
+    if (clipping) {
+      const transform = [wrapper, shape].map(node => node.getAttribute('transform')?.trim())
+        .filter(value => value && value !== 'none').join(' ');
+      if (transform) shape.setAttribute('transform', transform);
+      for (const name of ['clip-rule', 'visibility', 'font-family', 'font-size', 'font-weight', 'font-style', 'text-anchor']) {
+        if (wrapper.hasAttribute(name) && !shape.hasAttribute(name)) shape.setAttribute(name, wrapper.getAttribute(name));
+      }
+      if (wrapper.getAttribute('display') === 'none') shape.setAttribute('display', 'none');
+      if (wrapper.hasAttribute('clip-path')) {
+        if (shape.hasAttribute('clip-path')) throw new Error('Animate 兼容导出不支持叠加的裁切引用。');
+        shape.setAttribute('clip-path', wrapper.getAttribute('clip-path'));
+      }
+      if (wrapper.hasAttribute('id')) shape.setAttribute('id', wrapper.getAttribute('id'));
+      return shape;
     }
     wrapper.appendChild(shape);
     return wrapper;

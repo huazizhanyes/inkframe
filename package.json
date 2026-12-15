@@ -1,7 +1,7 @@
 {
   "name": "inkframe",
   "productName": "闪帧Ai画师",
-  "version": "0.1.4",
+  "version": "1.0.1",
   "description": "A layered SVG workbench powered by Codex CLI",
   "author": "Inkframe contributors",
   "license": "MIT",
@@ -16,7 +16,8 @@
     "build": "node build.mjs",
     "test": "node --test test/*.test.cjs",
     "package": "npm run build && electron-builder --config scripts/electron-builder.config.cjs --win nsis --publish never",
-    "package:mac": "npm run build && electron-builder --mac dmg --publish never"
+    "package:test-win": "npm run build && electron-builder --config scripts/test-win.config.cjs --win nsis --x64 --publish never",
+    "package:mac": "npm run build && electron-builder --config scripts/mac-builder.config.cjs --mac dmg --publish never"
   },
   "dependencies": {
     "@resvg/resvg-js": "2.6.2",
@@ -25,6 +26,7 @@
     "electron-updater": "6.8.12",
     "fflate": "0.8.2",
     "gifenc": "1.0.3",
+    "js-yaml": "4.3.2",
     "semver": "7.8.6",
     "svg-path-bbox": "2.1.0",
     "svgpath": "2.6.0"
@@ -37,6 +39,8 @@
     "playwright": "1.62.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
     "resedit": "1.7.2"
   },
   "build": {
@@ -47,7 +51,8 @@
     },
     "files": [
       "desktop/**",
-      "build/**",
+      "build/*.{js,css,html,png}",
+      "build/project-icons/**",
       "package.json"
     ],
     "extraResources": [

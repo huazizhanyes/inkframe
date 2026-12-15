@@ -1,6 +1,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
+const { spawn } = require('node:child_process');
+const { once } = require('node:events');
 const { createHash } = require('node:crypto');
 const os = require('node:os');
 const path = require('node:path');
@@ -40,6 +42,69 @@ test('SVG export preserves the layer coordinate system and validates format conv
   assert.throws(() => svgExport(invalid('<path d="M0 0 A"/>'), null, false), /无效路径/);
   assert.throws(() => svgExport(invalid('<use href="#missing"/>'), null, false), /缺少 SVG 引用 #missing/);
   assert.throws(() => animateSvg(invalid('<path d="M0 0 L1e999 0"/>'), null, true), /图层「sample」/);
+});
+
+test('SVG exports keep valid path geometry before an incomplete trailing close', () => {
+  const info = readSvg('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">'
+    + '<g id="sample"><path d="M0 0Q1 1 2 2 3 3Z"/></g></svg>');
+  const compatible = readSvg(animateSvg(info, null, false));
+  const data = compatible.root.getElementsByTagName('path')[0].getAttribute('d');
+  assert.match(data, /^M 0 0 C .* 2 2$/);
+  assert.doesNotMatch(data, /3 3|Z/);
+  const standard = readSvg(svgExport(info, null, false));
+  assert.equal(standard.root.getElementsByTagName('path')[0].getAttribute('d'), 'M0 0Q1 1 2 2');
+  assert.equal(info.root.getElementsByTagName('path')[0].getAttribute('d'), 'M0 0Q1 1 2 2 3 3Z');
+});
+
+test('project deletion works while a drawing process uses its external workspace', async t => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'inkframe-workspace-lock-'));
+  const projectFolder = path.join(folder, 'projects');
+  const projects = new Projects(projectFolder, resources);
+  let child;
+  let exited;
+  t.after(async () => {
+    if (child?.pid && child.exitCode === null && child.signalCode === null) {
+      child.kill();
+    }
+    await exited;
+    await fs.rm(folder, { recursive: true, force: true });
+  });
+
+  const project = await projects.create('prop', '可删除项目');
+  const stage = await projects.stage(project, null, { includeReference: false });
+  const work = path.basename(stage.cwd);
+  const draft = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">'
+    + '<g id="draft"><rect width="10" height="10"/></g></svg>';
+  await fs.writeFile(path.join(stage.cwd, 'visible.svg'), draft);
+  await projects.saveDrawingRetry(project, { work });
+  assert.equal(await projects.drawingWorkspace(project.id, work), stage.cwd);
+  child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    cwd: stage.cwd, stdio: 'ignore', windowsHide: true,
+  });
+  await once(child, 'spawn');
+  exited = once(child, 'exit');
+
+  const copyFolder = path.join(folder, 'project-copy');
+  await fs.mkdir(copyFolder);
+  await projects.copyProjectsTo(copyFolder);
+  const copy = new Projects(copyFolder, resources);
+  assert.equal(await copy.drawingWorkspace(project.id, work), path.join(copy.directory(project.id), 'work', work));
+  assert.equal((await copy.recoveryArtwork(await copy.get(project.id))).svg, draft);
+
+  await projects.moveToTrash(project.id);
+  assert.deepEqual(await projects.list(), []);
+  const [entry] = await projects.listTrash();
+  assert.equal(entry.id, project.id);
+  const restored = await projects.restoreTrash(entry.key, project.id);
+  assert.equal((await projects.recoveryArtwork(restored)).svg, draft);
+
+  child.kill();
+  await exited;
+  await projects.moveToTrash(project.id);
+  const [removed] = await projects.listTrash();
+  await projects.deleteTrash(removed.key, project.id);
+  assert.deepEqual(await projects.listTrash(), []);
+  assert.equal(await projects.drawingWorkspace(project.id, work), null);
 });
 
 test('single-layer export follows cross-layer references and repairs preserve unrelated content', () => {
@@ -196,7 +261,7 @@ test('projects stage the corresponding Skill and preserve earlier versions', asy
   assert.match(await fs.readFile((await projects.stage(scene)).skillPath, 'utf8'), /name: layered-svg-scene/);
 });
 
-test('character projects stage the V3 drawing workflow and preserve the approved artwork', async t => {
+test('character projects isolate legacy examples and preserve approved artwork', async t => {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'inkframe-character-'));
   t.after(() => fs.rm(folder, { recursive: true, force: true }));
   const projects = new Projects(folder, resources);
@@ -207,7 +272,8 @@ test('character projects stage the V3 drawing workflow and preserve the approved
   const stage = await projects.stage(imported);
   assert.equal(stage.name, 'layered-svg-character');
   assert.match(await fs.readFile(stage.skillPath, 'utf8'), /name: layered-svg-character/);
-  const skill = path.dirname(stage.skillPath);
+  assert.deepEqual(await fs.readdir(path.dirname(stage.skillPath)), ['SKILL.md']);
+  const skill = path.join(resources, 'skills', stage.name);
   await fs.access(path.join(skill, 'references', 'v3-quality.md'));
   await fs.access(path.join(skill, 'scripts', 'arm-poses.py'));
   const artwork = path.join(skill, 'assets', 'character-v3.svg');

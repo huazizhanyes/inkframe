@@ -161,7 +161,8 @@ function svgLayers(root, viewBox, addMaskedSymbol) {
   }
 
   function draw(node, inherited, parentMatrix, parentOpacity, insideClip = false) {
-    if (['title', 'desc', 'defs'].includes(node.localName)) return '';
+    // Definitions can also be inline siblings of the shapes that reference them.
+    if (['title', 'desc', 'defs', 'clipPath', 'linearGradient', 'radialGradient', 'pattern', 'mask'].includes(node.localName)) return '';
     const props = attributes(node, inherited);
     if (props.display === 'none') return '';
     const opacity = parentOpacity * alpha(node, 'opacity');

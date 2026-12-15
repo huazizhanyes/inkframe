@@ -10,17 +10,21 @@ function reviewRequired(stage) {
 }
 
 async function renderComparison(webContents, reference, mime, info, signal) {
+  return comparePng(webContents, reference, mime, await rasterize(info, 720, signal));
+}
+
+async function comparePng(webContents, reference, mime, png, region) {
   const sources = [
     'data:' + mime + ';base64,' + reference.toString('base64'),
-    'data:image/png;base64,' + (await rasterize(info, 720, signal)).toString('base64'),
+    'data:image/png;base64,' + png.toString('base64'),
   ];
   const result = await webContents.executeJavaScriptInIsolatedWorld(1001, [{ code: `
-    (${compareImages})(${JSON.stringify(sources)})
+    (${compareImages})(${JSON.stringify(sources)}, ${JSON.stringify(region)})
   ` }]);
   return { png: Buffer.from(result.png, 'base64'), diagnostics: result.diagnostics };
 }
 
-async function compareImages(sources) {
+async function compareImages(sources, region) {
   const images = await Promise.all(sources.map(async src => {
     const image = new Image();
     image.src = src;
@@ -28,7 +32,7 @@ async function compareImages(sources) {
     return image;
   }));
   const maxSide = 720;
-  const reference = images[0];
+  const reference = region ? images[1] : images[0];
   const width = Math.max(1, Math.round(maxSide * reference.naturalWidth / Math.max(reference.naturalWidth, reference.naturalHeight)));
   const height = Math.max(1, Math.round(maxSide * reference.naturalHeight / Math.max(reference.naturalWidth, reference.naturalHeight)));
   const canvas = document.createElement('canvas');
@@ -44,6 +48,12 @@ async function compareImages(sources) {
   ctx.fillText('Reference', 0, 20);
   ctx.fillText('SVG', width + gap, 20);
   images.forEach((image, index) => {
+    if (region && index === 0) {
+      const [x, y, w, h] = region;
+      ctx.drawImage(image, x * image.naturalWidth, y * image.naturalHeight, w * image.naturalWidth,
+        h * image.naturalHeight, 0, header, width, height);
+      return;
+    }
     const scale = Math.min(width / image.naturalWidth, height / image.naturalHeight);
     const w = image.naturalWidth * scale;
     const h = image.naturalHeight * scale;
@@ -79,4 +89,4 @@ function currentInlineReview(svg, comparison, text) {
     ? { ...review, mode: 'inline' } : null;
 }
 
-module.exports = { digest, reviewRequired, renderComparison, readReview, currentInlineReview };
+module.exports = { comparePng, digest, reviewRequired, renderComparison, readReview, currentInlineReview };

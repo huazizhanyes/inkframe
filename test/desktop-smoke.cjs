@@ -175,9 +175,10 @@ async function check() {
     await page.locator('.model-trigger[title="6.2 Sol · 高"]').waitFor({ timeout: 35000 });
     await modelTrigger().click();
     const values = await modelMenu().locator('[data-model]').evaluateAll(options => options.map(option => option.dataset.model));
-    assert.deepEqual(values, ['gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.2-astra']);
+    assert.deepEqual(values.slice(0, 2), ['gpt-6.2-sol', 'gpt-6.2-astra']);
+    assert.equal(new Set(values).size, values.length);
     await modelOption(values[1]).hover();
-    const hoverMenu = page.getByRole('menu', { name: '6 Astra 推理程度' });
+    const hoverMenu = page.getByRole('menu', { name: '6.2 Astra 推理程度' });
     await hoverMenu.waitFor();
     assert.equal(await hoverMenu.locator('.model-glyph img').evaluate(async image => {
       await image.decode();
@@ -204,8 +205,8 @@ async function check() {
     assert.equal(await modelTrigger().getAttribute('aria-expanded'), 'false');
     assert.equal(await modelTrigger().evaluate(button => document.activeElement === button), true);
     await chooseHigh(values[1]);
-    assert.equal(await modelTrigger().getAttribute('title'), '6 Astra · 高');
-    await page.getByRole('button', { name: 'Codex 设置' }).click();
+    assert.equal(await modelTrigger().getAttribute('title'), '6.2 Astra · 高');
+    await page.getByRole('button', { name: '连接设置' }).click();
     await page.getByRole('heading', { name: '已检测到 Codex 配置' }).waitFor();
     await page.getByRole('button', { name: '配置中转站' }).click();
     const address = page.getByRole('textbox', { name: 'API 基地址' });
@@ -268,14 +269,12 @@ async function check() {
     }, qrFixtures);
     const communityButton = page.getByRole('button', { name: '许愿池' });
     const community = page.getByRole('dialog', { name: '许愿池' });
-    const appreciation = community.getByRole('img', { name: '微信赞赏码' });
     const qrImage = community.getByRole('img', { name: '闪帧 Ai 交流群二维码' });
     await communityButton.click();
     await community.getByRole('alert').getByText('群二维码更新中').waitFor();
-    await appreciation.evaluate(image => image.decode());
     await community.getByRole('button', { name: '重试' }).click();
     await qrImage.evaluate(image => image.decode());
-    assert.ok((await appreciation.boundingBox()).x < (await qrImage.boundingBox()).x);
+    assert.equal(await community.getByRole('img').count(), 1);
     const originalQr = await qrImage.getAttribute('src');
     await community.getByRole('button', { name: '刷新二维码' }).click();
     await community.getByRole('alert').getByText('暂时无法加载群二维码').waitFor();
@@ -294,7 +293,7 @@ async function check() {
     assert.equal(new Set(qrRequests).size, 5);
     console.log('Desktop verified community QR load, retry, refresh and reopen');
     if (relayKey) {
-      await page.getByRole('button', { name: 'Codex 设置' }).click();
+      await page.getByRole('button', { name: '连接设置' }).click();
       await page.getByRole('button', { name: /配置中转站|更换配置/ }).click();
       await page.getByLabel('API 密钥').fill(relayKey);
       await page.getByRole('button', { name: '验证并启用' }).click();
@@ -304,7 +303,7 @@ async function check() {
       assert.equal(settings.includes(relayKey), false);
       await page.reload();
       await page.getByRole('button', { name: 'Codex 可用' }).waitFor();
-      await page.getByRole('button', { name: 'Codex 设置' }).click();
+      await page.getByRole('button', { name: '连接设置' }).click();
       assert.match(await page.locator('.connection-card').innerText(), /HZ.*中转站/);
       await page.getByRole('button', { name: '更换配置' }).click();
       assert.equal(await address.inputValue(), 'https://sub2api.hzzy.top/');
@@ -428,14 +427,14 @@ async function check() {
         assert.ok(first.turn && first.thread && first.elapsedMs > 0);
         const versionSvg = version => readFile(path.join(projectsPath, id, 'versions', version.id, 'result.svg'), 'utf8');
         const original = await versionSvg(first);
-        await page.getByRole('button', { name: '设为定稿' }).click();
-        await page.getByRole('button', { name: '已定稿', pressed: true }).waitFor();
+        assert.equal(await page.getByRole('button', { name: /设为定稿|制作动态表情/ }).count(), 0);
+        assert.equal(await page.locator('.history-model').first().getAttribute('title'), first.model);
         await electron.close();
         electron = await launch();
         page = await electron.firstWindow();
         page.on('pageerror', error => errors.push(error.message));
         await page.getByRole('heading', { name: '初稿测试' }).waitFor();
-        await page.getByRole('button', { name: '已定稿', pressed: true }).waitFor();
+        assert.equal(await page.locator('.history-model').first().getAttribute('title'), first.model);
         await page.getByRole('button', { name: /图层\s*\d+/ }).click();
         const edit = async (prompt, number) => {
           await page.getByRole('button', { name: '肤色底', exact: true }).click();
@@ -453,14 +452,16 @@ async function check() {
         assert.equal(second.thread, first.thread);
         assert.notEqual(second.turn, first.turn);
         assert.equal(second.parent, first.id);
-        await page.getByRole('button', { name: /v1 · 初稿.*定稿/ }).click();
+        const firstGroup = page.locator('.history-group').filter({ hasText: 'V1' }).last();
+        if (await firstGroup.locator('.history-heading').getAttribute('aria-expanded') === 'false') await firstGroup.locator('.history-heading').click();
+        await firstGroup.getByRole('button', { name: '成品', exact: true }).click();
         assert.equal(await page.getByRole('textbox', { name: '绘制指令' }).count(), 0);
         await page.getByRole('button', { name: '从 v1 继续' }).click();
         await edit('只改肤色底，把矩形的 fill 改为 #dfa587，其他内容保持原样。', 3);
-        const { finalVersion, versions: [third] } = await locateProject();
+        const { versions: [third] } = await locateProject();
         assert.equal(third.thread, first.thread);
         assert.equal(third.parent, first.id);
-        assert.equal(finalVersion, first.id);
+        assert.ok(third.model);
         assert.equal(await versionSvg(first), original);
         assert.match(await versionSvg(third), /fill="#dfa587"/);
         await page.getByRole('button', { name: /v3 · 修改版.*基于 v1/ }).waitFor();
@@ -468,7 +469,7 @@ async function check() {
       }
     }
     if (relayKey) {
-      await page.getByRole('button', { name: 'Codex 设置' }).click();
+      await page.getByRole('button', { name: '连接设置' }).click();
       await page.getByRole('button', { name: '切回本机 Codex' }).click();
       await page.getByText('已切回本机 Codex').waitFor();
       assert.equal(JSON.parse(await readFile(path.join(profile, 'settings.json'), 'utf8')).provider, 'local');

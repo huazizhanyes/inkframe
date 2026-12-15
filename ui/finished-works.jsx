@@ -15,7 +15,7 @@ export function FinishedWorks({ items, selected, open, toggle, disabled, select,
   const [range, setRange] = useState({ left: 0, width: 0 });
   const [thumbnails, setThumbnails] = useState(() => new Map());
   const works = useMemo(() => items.filter(item => item.versions.length).map(project => {
-    const cover = project.versions.find(version => version.id === project.finalVersion) ?? project.versions[0];
+    const cover = project.versions[0];
     return { project, cover, key: project.id + '/' + cover.id };
   }), [items]);
   const start = Math.min(Math.floor(range.left / cardStep), Math.max(0, works.length - 1));

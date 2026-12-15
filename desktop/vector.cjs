@@ -47,9 +47,15 @@ function pathData(node) {
   }
 }
 
-function absolutePath(data) {
+function absolutePath(data, allowIncompleteClose = false) {
   const path = svgpath(data);
-  if (path.err) throw new Error(path.err);
+  if (path.err) {
+    const offset = Number(/at pos (\d+)\)$/.exec(path.err)?.[1]);
+    const trailingClose = Number.isInteger(offset) && /^z\s*$/i.test(data.slice(offset));
+    if (!allowIncompleteClose || !trailingClose || path.segments.length < 2) throw new Error(path.err);
+    // Ignore an incomplete trailing command before Z. SVG renderers keep the
+    // valid path prefix, and filling that open subpath closes it implicitly.
+  }
   path.abs().unshort();
   if (path.segments.some(segment => !segment.slice(1).every(Number.isFinite))) {
     throw new Error('路径坐标超出有效范围。');
@@ -114,8 +120,10 @@ function cubicArc(x, y, [rx, ry, angle, large, sweep, endX, endY], tolerance) {
   });
 }
 
-function cubicPath(data, tolerance = .01) {
-  const path = absolutePath(data);
+function cubicPath(data, tolerance = .01, compact = false) {
+  // Round generated controls only, never endpoints. Respect magnification.
+  const digits = Math.min(15, Math.max(3, Math.ceil(-Math.log10(tolerance / 50))));
+  const path = absolutePath(data, true);
   const commands = [];
   path.iterate(([command, ...values], _index, x, y) => {
     if (!'MLHVQCAZ'.includes(command)) throw new Error('暂不支持路径指令 ' + command + '。');
@@ -130,6 +138,9 @@ function cubicPath(data, tolerance = .01) {
     const parts = command === 'A' ? cubicArc(x, y, values, tolerance) : [segment];
     for (const part of parts) {
       if (!part.slice(1).every(Number.isFinite)) throw new Error('路径坐标超出有效范围。');
+      if (compact && (command === 'Q' || command === 'A') && part[0] === 'C') {
+        for (let i = 1; i <= 4; i++) part[i] = Number(part[i].toFixed(digits));
+      }
       commands.push(part.join(' '));
       if (commands.length > 100000) throw new Error('转换后的路径包含过多节点。');
     }

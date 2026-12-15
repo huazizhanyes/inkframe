@@ -1,11 +1,42 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Ellipsis, Pencil, Trash2 } from 'lucide-react';
 
-export function ProjectCard({ item, category, fallback, selected, phase, disabled, select, rename, remove, actionsOpen, toggleActions }) {
-  const cover = item.versions.find(version => version.id === item.finalVersion) ?? item.versions[0];
+export function ProjectCard({ item, category, fallback, selected, phase, proposal, disabled, select, rename, remove, actionsOpen, toggleActions }) {
+  const cover = item.versions[0];
   const source = cover?.id ?? item.reference?.file;
   const row = useRef(null);
   const more = useRef(null);
+  const menu = useRef(null);
+  useLayoutEffect(() => {
+    if (actionsOpen) menu.current.querySelector('button').focus({ preventScroll: true });
+  }, [actionsOpen]);
+  useLayoutEffect(() => {
+    if (!actionsOpen) return;
+    const anchor = row.current;
+    const popup = menu.current;
+    const list = anchor.closest('.project-list');
+    function position() {
+      const rect = anchor.getBoundingClientRect();
+      const bounds = list.getBoundingClientRect();
+      if (rect.bottom <= bounds.top || rect.top >= bounds.bottom) return toggleActions(false);
+      popup.style.left = Math.min(rect.right + 8, innerWidth - popup.offsetWidth - 8) + 'px';
+      popup.style.top = Math.max(8, Math.min(rect.top + (rect.height - popup.offsetHeight) / 2,
+        innerHeight - popup.offsetHeight - 8)) + 'px';
+    }
+    function dismiss(event) {
+      if (!anchor.contains(event.target) && !popup.contains(event.target)) toggleActions(false);
+    }
+    position();
+    document.addEventListener('pointerdown', dismiss, true);
+    list.addEventListener('scroll', position);
+    window.addEventListener('resize', position);
+    return () => {
+      document.removeEventListener('pointerdown', dismiss, true);
+      list.removeEventListener('scroll', position);
+      window.removeEventListener('resize', position);
+    };
+  }, [actionsOpen, toggleActions]);
   const [thumbnail, setThumbnail] = useState(null);
   useEffect(() => {
     if (!source) return;
@@ -19,10 +50,11 @@ export function ProjectCard({ item, category, fallback, selected, phase, disable
     observer.observe(row.current);
     return () => { active = false; observer.disconnect(); };
   }, [item.id, source, cover?.id]);
-  const status = phase ? '绘制中' : item.drawingRetry ? '已暂停' : cover ? 'V' + cover.number + (item.finalVersion ? ' · 定稿' : '') : item.reference ? '已导入参考图' : '待导入';
+  const status = phase === 'queued' ? '排队中' : phase === 'planning' ? '识别中' : phase ? '绘制中'
+    : proposal ? (proposal.error ? '识别失败' : '待确认') : item.drawingRetry ? '已暂停' : cover ? 'V' + cover.number : item.reference ? '已导入参考图' : '待导入';
   const src = thumbnail?.source === source && thumbnail?.src;
   return <div ref={row} className={'project-row' + (selected ? ' active' : '')} onBlur={event => {
-    if (actionsOpen && !event.currentTarget.contains(event.relatedTarget)) toggleActions(false);
+    if (actionsOpen && !event.currentTarget.contains(event.relatedTarget) && !menu.current?.contains(event.relatedTarget)) toggleActions(false);
   }} onKeyDown={event => {
     if (event.key === 'Escape' && actionsOpen) { toggleActions(false); more.current.focus(); }
   }}>
@@ -33,9 +65,9 @@ export function ProjectCard({ item, category, fallback, selected, phase, disable
     </button>
     <button ref={more} className="project-more icon-btn" aria-expanded={actionsOpen} aria-label={'项目操作 ' + item.name}
       disabled={disabled || !!phase} title="项目操作" onClick={() => toggleActions(!actionsOpen)}><Ellipsis size={16}/></button>
-    {actionsOpen && <div className="project-actions-inline">
+    {actionsOpen && createPortal(<div ref={menu} className="project-actions-popup" role="group" aria-label="项目操作">
       <button aria-label={'重命名 ' + item.name} onClick={rename}><Pencil size={13}/>改名</button>
       <button aria-label={'移除项目 ' + item.name} onClick={remove}><Trash2 size={13}/>移除</button>
-    </div>}
+    </div>, document.body)}
   </div>;
 }

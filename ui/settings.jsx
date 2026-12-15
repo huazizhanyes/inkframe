@@ -1,14 +1,13 @@
+import { KeyField } from './key-field.jsx';
 import React, { useState } from 'react';
 import { ArrowUpRight, Check, CircleAlert, Download, FolderOpen, RefreshCw, Search, Server, Terminal, X } from 'lucide-react';
 
-export const defaultModels = ['gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.2-astra'];
-const labels = {
-  'gpt-6.2-sol': '6.2 Sol',
-  'gpt-6-astra': '6 Astra',
-  'gpt-6.1-sol': '6.1 Sol',
-  'gpt-6.2-astra': '6.2 Astra',
-};
-export const modelLabel = item => labels[item.id] ?? item.name;
+export const defaultModels = ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra'];
+export function modelLabel({ id, name }) {
+  const match = /^(?:gpt-)?(\d+(?:\.\d+)?)-(astra|sol)$/i.exec(id);
+  if (match) return match[1] + (match[2].toLowerCase() === 'sol' ? ' Sol' : ' Astra');
+  return name || id;
+}
 const api = window.workbench;
 const defaultRelay = 'https://sub2api.hzzy.top/';
 
@@ -17,7 +16,7 @@ const connectionStates = {
   'server-error': ['Codex 暂时无法启动', '请重新检测。若问题持续，可以重新安装 Codex。'],
   credentials: ['连接 Codex', '可使用推荐的 HZZY 中转站、自定义中转站或 ChatGPT 账号。'],
   detected: ['已检测到 Codex 配置', '可以开始绘制，也可以先验证连接。'],
-  ready: ['Codex 已连接', '可以开始绘制。'],
+  ready: ['Codex 已连接', '绘制和对话可用。'],
   unavailable: ['Codex 连接失败', '检查下方原因，再验证连接或更换配置。'],
 };
 
@@ -29,7 +28,7 @@ function normalizedUrl(value) {
   } catch { return ''; }
 }
 
-function RelayForm({ provider, disabled, pending, connect, cancel }) {
+function RelayForm({ provider, models, disabled, pending, connect, cancel }) {
   const recommended = provider.recommendedUrl || defaultRelay;
   const profile = provider.profiles?.[provider.kind];
   const [baseUrl, setBaseUrl] = useState(profile?.baseUrl ?? recommended);
@@ -55,13 +54,13 @@ function RelayForm({ provider, disabled, pending, connect, cancel }) {
     </div>
     <label className="field">API 基地址<input required autoFocus value={baseUrl} maxLength={1024} disabled={disabled} type="url"
       onChange={event => setBaseUrl(event.target.value)} placeholder="https://example.com/v1"/></label>
-    <label className="field">API 密钥<input type="password" autoComplete="off" disabled={disabled} required={!saved}
-      maxLength={4096} value={key} placeholder={saved ? '已保存 · 留空沿用' : '粘贴密钥'} onChange={event => setKey(event.target.value)}/></label>
+    <KeyField disabled={disabled} required={!saved}
+      maxLength={4096} value={key} placeholder={saved ? '已保存 · 留空沿用' : '粘贴密钥'} onChange={event => setKey(event.target.value)}/>
     <details className="advanced-connection">
       <summary>高级设置</summary>
       <label className="field">验证模型 ID<input type="text" list="relay-models" maxLength={200} disabled={disabled} value={model}
         onChange={event => setModel(event.target.value)} placeholder="供应商提供的模型 ID"/></label>
-      <datalist id="relay-models">{defaultModels.map(id => <option value={id} key={id}/>)}</datalist>
+      <datalist id="relay-models">{[...new Set([...models.filter(item => item.image).map(item => item.id), ...defaultModels])].map(id => <option value={id} key={id}/>)}</datalist>
     </details>
     <p className="privacy-note">可填其他中转站的 API 基地址。验证会通过 Codex 发送内置样例图，可能产生少量用量。</p>
     {error && <p className="error-text" role="alert">{error}</p>}
@@ -74,7 +73,7 @@ function RelayForm({ provider, disabled, pending, connect, cancel }) {
 
 export function Settings({
   status, statusError, models, modelError, visible, toggleModel, resetModels, tab, setTab, pending, busy, refreshing,
-  download, installError, installCodex, setup, connect, verify, refresh, close, projectFolder, changeProjectFolder, managing, layerLocked,
+  download, installError, installCodex, setup, connect, verify, refresh, projectFolder, changeProjectFolder, managing, layerLocked, imageSettings,
 }) {
   const provider = status.provider ?? {};
   const active = provider.kind ?? 'local';
@@ -97,7 +96,6 @@ export function Settings({
     : connectionStates[state];
   const canVerify = ['detected', 'ready', 'unavailable'].includes(state);
   const canConfigure = !!status.cli && state !== 'check-error' && (!startupError || !!profile);
-  const canStart = ready || state === 'detected';
   const installButton = (missing || startupError) && status.automaticInstall;
   const StatusIcon = ready ? Check : state === 'unavailable' || startupError || statusError ? CircleAlert : Terminal;
 
@@ -107,18 +105,19 @@ export function Settings({
     if (result?.error) setIssue(result.error);
   }
 
-  if (tab === 'relay') return <RelayForm provider={provider} disabled={disabled} pending={pending} connect={connect}
+  if (tab === 'relay') return <RelayForm provider={provider} models={models} disabled={disabled} pending={pending} connect={connect}
     cancel={() => setTab('connection')}/>;
 
   return <>
     <div className="settings-tabs segmented" aria-label="设置页面">
-      <button aria-pressed={tab === 'connection'} disabled={!!download} onClick={() => setTab('connection')}>连接</button>
+      <button aria-pressed={tab === 'connection'} disabled={!!download} onClick={() => setTab('connection')}>Codex 连接</button>
+      <button aria-pressed={tab === 'images'} disabled={!!download} onClick={() => setTab('images')}>图片生成</button>
       <button aria-pressed={tab === 'models'} disabled={!!download} onClick={() => setTab('models')}>模型</button>
       <button aria-pressed={tab === 'storage'} disabled={!!download} onClick={() => setTab('storage')}>存储</button>
     </div>
-    {tab === 'storage' ? <div className="storage-settings">
+    {tab === 'images' ? imageSettings : tab === 'storage' ? <div className="storage-settings">
       <label className="field">项目存储位置<input readOnly value={projectFolder} spellCheck={false}/></label>
-      <p className="muted">参考图、分层 SVG、历史版本和动态稿都保存在这里。</p>
+      <p className="muted">参考图、分层 SVG 和历史版本都保存在这里。</p>
       <button className="button primary" disabled={!projectFolder || pending || busy || managing || layerLocked} onClick={changeProjectFolder}>
         <FolderOpen size={15}/>{managing ? '正在处理…' : '选择文件夹'}
       </button>
@@ -140,7 +139,6 @@ export function Settings({
         <div className="connection-actions">
           {status.loginPending ? <button className="button" disabled={disabled}
             onClick={() => setup(api['cancel-login'])}>取消登录</button> : <>
-            {canStart && <button className="button primary" disabled={disabled} onClick={close}>开始绘制</button>}
             {(startupError || state === 'check-error' || (missing && !status.automaticInstall)) &&
               <button className="button primary" disabled={disabled} onClick={() => setup(api.redetect)}><RefreshCw size={13}/>重新检测</button>}
             {installButton && <button className={missing ? 'button primary' : 'button'} disabled={disabled} onClick={installCodex}>
@@ -167,13 +165,13 @@ export function Settings({
         <label className="model-search"><Search size={16}/><input aria-label="搜索模型" placeholder="搜索模型名称或 ID" value={query} onChange={event => setQuery(event.target.value)}/>
           {!!query && <button className="icon-btn" aria-label="清空搜索" onClick={() => setQuery('')}><X size={14}/></button>}
         </label>
-        <button className="button" disabled={disabled} onClick={() => setup(refresh)}><RefreshCw size={14}/>刷新模型</button>
+        <button className="button" disabled={disabled} onClick={() => { setQuery(''); refresh(true); }}><RefreshCw size={14} className={refreshing ? 'connection-spinner' : ''}/>{refreshing ? '刷新中…' : '刷新模型'}</button>
       </div>
       <div className="model-caption"><span>{activeLabel} · {models.length} 个模型 · 已选 {models.filter(item => item.image && visible.includes(item.id)).length} 个</span>
         <button className="button" onClick={resetModels}>恢复默认</button>
       </div>
       {modelError && <p className="error-text">{modelError}</p>}
-      {models.length > 0 && unavailable.length > 0 && <p className="unavailable-models">当前目录缺少 {unavailable.map(id => labels[id] ?? id).join('、')}</p>}
+      {models.length > 0 && unavailable.length > 0 && <p className="unavailable-models">当前目录缺少 {unavailable.map(id => modelLabel({ id })).join('、')}</p>}
       <div className="model-list">
         {filtered.map(item => <label key={item.id} className="model-row">
           <span><b>{modelLabel(item)}</b><small>{item.id}{item.image ? '' : ' · 仅文本'}</small></span>
