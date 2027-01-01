@@ -30,8 +30,8 @@ function copyArtwork(svg, layers, hidden, solo) {
       if (!attr.namespaceURI) element.setAttribute(attr.name, attr.value);
       else if (attr.namespaceURI === xlinkNs && attr.localName === 'href') element.setAttributeNS(xlinkNs, 'xlink:href', attr.value);
     }
-    if (key && hidden.has(key)) element.setAttribute('display', 'none');
-    if (key && shapeNames.has(node.localName)) keys.set(element, key);
+    if (key && key !== solo && hidden.has(key)) element.setAttribute('display', 'none');
+    if (key && (node.parentElement === parsed || shapeNames.has(node.localName))) keys.set(element, key);
     Array.from(node.children).forEach((child, index) => {
       const childKey = node === parsed
         ? layerIds.has(child.id) && child.id : key && !definitionNames.has(child.localName) && key + '/' + index;
@@ -77,6 +77,28 @@ async function paintedAt(root, target, x, y, signal) {
     }
   }
   appendBranches(root, copy);
+  // A <use> can also point into a different visible layer. Preserve those
+  // targets without letting the other layers affect the alpha sample.
+  const extra = document.createElementNS(svgNs, 'defs');
+  const present = new Set(Array.from(copy.querySelectorAll('[id]'), node => node.id));
+  const queue = [copy];
+  while (queue.length) {
+    const branch = queue.pop();
+    for (const node of [branch, ...branch.querySelectorAll('*')]) {
+      for (const attr of node.attributes) {
+        const id = attr.localName === 'href' ? attr.value.slice(1) : /url\(\s*['"]?#([\w:.-]+)/i.exec(attr.value)?.[1];
+        if (!id || present.has(id)) continue;
+        const source = root.getRootNode().getElementById(id);
+        if (!source || source === root || source.contains(target)) continue;
+        present.add(id);
+        const definition = source.cloneNode(true);
+        for (const nested of definition.querySelectorAll('[id]')) present.add(nested.id);
+        extra.append(definition);
+        queue.push(definition);
+      }
+    }
+  }
+  if (extra.childElementCount) copy.prepend(extra);
   const bounds = root.getBoundingClientRect();
   if (!bounds.width || !bounds.height) return false;
   const image = new Image();
@@ -90,12 +112,96 @@ async function paintedAt(root, target, x, y, signal) {
   return context.getImageData(0, 0, 1, 1).data[3] > 4;
 }
 
-export function LayerPicker({ view, hidden, solo, select }) {
+// While the moving branch can paint outside the SVG, keep the original viewport
+// on its siblings, including those inside transformed groups during an Alt drag.
+function clipStationaryArtwork(root, moving) {
+  const { left, top, right, bottom } = root.getBoundingClientRect();
+  const corners = [[left, top], [right, top], [right, bottom], [left, bottom]];
+  const groups = [];
+  for (let branch = moving; branch !== root; branch = branch.parentElement) {
+    const parent = branch.parentElement;
+    const siblings = Array.from(parent.children);
+    const index = siblings.indexOf(branch);
+    const inverse = parent.getScreenCTM().inverse();
+    const points = corners.map(([x, y]) => {
+      const point = new DOMPoint(x, y).matrixTransform(inverse);
+      return point.x + 'px ' + point.y + 'px';
+    });
+    for (const side of [siblings.slice(0, index), siblings.slice(index + 1)]) {
+      if (!side.some(node => !definitionNames.has(node.localName))) continue;
+      const group = document.createElementNS(svgNs, 'g');
+      group.style.clipPath = 'polygon(' + points.join(',') + ') view-box';
+      parent.insertBefore(group, side[0]);
+      group.append(...side);
+      groups.push(group);
+    }
+  }
+  return () => {
+    for (const group of groups) group.replaceWith(...group.childNodes);
+  };
+}
+
+export function LayerPicker({ view, hidden, solo, select, panHeld }) {
   const host = useRef(null);
   const outline = useRef(null);
   const picker = useRef(null);
   const pending = useRef(null);
   const frame = useRef(0);
+  const drag = useRef(null);
+
+  function resetDrag(release = true) {
+    const state = drag.current;
+    cancelAnimationFrame(frame.current);
+    pending.current?.abort();
+    if (outline.current) outline.current.hidden = true;
+    if (!state) return;
+    drag.current = null;
+    state.unclip?.();
+    if (state.wrapper) state.wrapper.replaceWith(state.node);
+    host.current?.removeAttribute('data-dragging');
+    if (release && host.current?.hasPointerCapture(state.id)) host.current.releasePointerCapture(state.id);
+  }
+
+  function moveDrag(state, x, y) {
+    state.x = x;
+    state.y = y;
+    if (Math.hypot(x - state.startX, y - state.startY) > 3) state.dragging = true;
+    if (!state.node || !state.dragging || state.released) return;
+    if (!state.wrapper) {
+      const parent = state.node.parentElement;
+      const inverse = parent?.getScreenCTM()?.inverse();
+      if (!inverse || !Number.isFinite(inverse.a)) return;
+      state.inverse = inverse;
+      // Translate a temporary wrapper so existing transforms and any <use>
+      // references to this component retain their original coordinates.
+      state.wrapper = document.createElementNS(svgNs, 'g');
+      parent.insertBefore(state.wrapper, state.node);
+      state.wrapper.append(state.node);
+      state.unclip = clipStationaryArtwork(picker.current.root, state.wrapper);
+      host.current.setAttribute('data-dragging', '');
+      outline.current.hidden = true;
+    }
+    const delta = new DOMPoint(x - state.startX, y - state.startY, 0, 0).matrixTransform(state.inverse);
+    state.wrapper.setAttribute('transform', 'translate(' + delta.x + ' ' + delta.y + ')');
+  }
+
+  function finishDrag(state) {
+    resetDrag();
+    if (!state.dragging) select(state.key);
+  }
+
+  function updateOutline(target) {
+    const bounds = host.current?.getBoundingClientRect();
+    const rect = target.getBoundingClientRect();
+    if (!bounds?.width || !bounds.height) return;
+    Object.assign(outline.current.style, {
+      left: (rect.left - bounds.left) / bounds.width * 100 + '%',
+      top: (rect.top - bounds.top) / bounds.height * 100 + '%',
+      width: rect.width / bounds.width * 100 + '%',
+      height: rect.height / bounds.height * 100 + '%',
+    });
+    outline.current.hidden = false;
+  }
 
   useEffect(() => {
     const element = host.current;
@@ -103,22 +209,36 @@ export function LayerPicker({ view, hidden, solo, select }) {
     const { root, keys } = copyArtwork(view.preview ?? view.svg, view.layers, new Set(hidden), solo);
     if (!root) return;
     const style = document.createElement('style');
-    style.textContent = ':host > svg { display: block; width: 100%; height: 100%; } :host { opacity: 0; }';
+    style.textContent = `
+      :host { opacity: 0; pointer-events: auto; }
+      :host > svg { display: block; width: 100%; height: 100%; overflow: hidden; }
+      :host([data-dragging]) { opacity: 1; }
+      :host([data-dragging]) > svg { overflow: visible; }
+    `;
     shadow.replaceChildren(style, root);
     picker.current = { root, keys, shadow };
     return () => {
-      pending.current?.abort();
-      cancelAnimationFrame(frame.current);
-      if (outline.current) outline.current.hidden = true;
+      resetDrag(false);
       picker.current = null;
       shadow.replaceChildren();
     };
   }, [view, hidden, solo]);
 
-  async function hit(x, y, commit) {
+  useEffect(() => {
+    const cancel = () => resetDrag();
+    const escape = event => { if (event.key === 'Escape') resetDrag(); };
+    window.addEventListener('blur', cancel);
+    window.addEventListener('keydown', escape);
+    return () => {
+      window.removeEventListener('blur', cancel);
+      window.removeEventListener('keydown', escape);
+      resetDrag(false);
+    };
+  }, []);
+
+  async function hit(x, y, precise) {
     pending.current?.abort();
     const controller = new AbortController();
-    controller.committing = commit;
     pending.current = controller;
     const current = picker.current;
     if (!current) return;
@@ -139,39 +259,64 @@ export function LayerPicker({ view, hidden, solo, select }) {
         if (controller.signal.aborted) return;
         if (!painted) continue;
       }
-      if (commit) select(keys.get(candidate));
-      const bounds = host.current.getBoundingClientRect();
-      const target = candidate.getBoundingClientRect();
-      if (!bounds.width || !bounds.height) return;
-      Object.assign(outline.current.style, {
-        left: (target.left - bounds.left) / bounds.width * 100 + '%',
-        top: (target.top - bounds.top) / bounds.height * 100 + '%',
-        width: target.width / bounds.width * 100 + '%',
-        height: target.height / bounds.height * 100 + '%',
-      });
-      outline.current.hidden = false;
-      return;
+      let node = candidate;
+      if (!precise) while (node.parentElement !== root) node = node.parentElement;
+      updateOutline(node);
+      return { node, key: keys.get(node) };
     }
     outline.current.hidden = true;
+    return null;
   }
 
   return <>
     <div className="layer-picker" ref={host} aria-hidden="true"
       onPointerMove={event => {
-        const { clientX, clientY } = event;
+        if (drag.current?.id === event.pointerId) {
+          moveDrag(drag.current, event.clientX, event.clientY);
+          return;
+        }
+        if (panHeld || drag.current || event.buttons) return;
+        const { clientX, clientY, altKey } = event;
         cancelAnimationFrame(frame.current);
-        frame.current = requestAnimationFrame(() => { if (!pending.current?.committing) hit(clientX, clientY, false); });
+        frame.current = requestAnimationFrame(() => { if (!drag.current) hit(clientX, clientY, altKey); });
       }}
       onPointerLeave={() => {
         cancelAnimationFrame(frame.current);
-        if (!pending.current?.committing) pending.current?.abort();
-        outline.current.hidden = true;
+        if (!drag.current) {
+          pending.current?.abort();
+          outline.current.hidden = true;
+        }
       }}
-      onClick={async event => {
+      onPointerDown={async event => {
+        if (panHeld || event.button !== 0 || !event.isPrimary) return;
+        if (drag.current) return;
+        event.preventDefault();
+        event.stopPropagation();
         cancelAnimationFrame(frame.current);
-        const result = hit(event.clientX, event.clientY, true);
-        const request = pending.current;
-        try { await result; } finally { request.committing = false; }
+        pending.current?.abort();
+        const state = { id: event.pointerId, startX: event.clientX, startY: event.clientY,
+          x: event.clientX, y: event.clientY, node: null, dragging: false, released: false };
+        drag.current = state;
+        event.currentTarget.setPointerCapture(event.pointerId);
+        const result = await hit(event.clientX, event.clientY, event.altKey);
+        if (drag.current !== state) return;
+        if (!result) { resetDrag(); return; }
+        state.node = result.node;
+        state.key = result.key;
+        if (state.released) finishDrag(state);
+        else moveDrag(state, state.x, state.y);
+      }}
+      onPointerUp={event => {
+        if (drag.current?.id !== event.pointerId) return;
+        event.preventDefault();
+        const state = drag.current;
+        state.released = true;
+        if (state.node) finishDrag(state);
+      }}
+      onPointerCancel={event => { if (drag.current?.id === event.pointerId) resetDrag(); }}
+      onLostPointerCapture={event => { if (drag.current?.id === event.pointerId && !drag.current.released) resetDrag(false); }}
+      onContextMenu={event => {
+        if (drag.current) event.preventDefault();
       }}/>
     <div className="layer-pick-outline" ref={outline} hidden/>
   </>;

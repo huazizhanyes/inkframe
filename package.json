@@ -1,8 +1,8 @@
 {
   "name": "inkframe",
   "productName": "闪帧Ai画师",
-  "version": "1.0.1",
-  "description": "A layered SVG workbench powered by Codex CLI",
+  "version": "1.1.0",
+  "description": "A layered SVG workbench with bundled Codex and progressive draft previews",
   "author": "Inkframe contributors",
   "license": "MIT",
   "private": true,
@@ -13,8 +13,11 @@
   "main": "desktop/main.cjs",
   "scripts": {
     "start": "npm run build && node start.mjs",
+    "setup:codex": "node scripts/stage-codex.cjs",
     "build": "node build.mjs",
     "test": "node --test test/*.test.cjs",
+    "test:drawing-resilience": "npm run build && node test/drawing-faults-smoke.cjs && node test/drawing-transport-smoke.cjs && node test/paused-drawing-smoke.cjs && node test/layer-editor-smoke.cjs",
+    "test:drawing-ui": "npm run build && node test/local-drawing-smoke.cjs && node test/drawing-stream-smoke.cjs && node test/relay-settings-smoke.cjs && node test/drawing-pen-smoke.cjs && node test/drawing-notification-smoke.cjs && node test/trash-shelf-smoke.cjs",
     "package": "npm run build && electron-builder --config scripts/electron-builder.config.cjs --win nsis --publish never",
     "package:test-win": "npm run build && electron-builder --config scripts/test-win.config.cjs --win nsis --x64 --publish never",
     "package:mac": "npm run build && electron-builder --config scripts/mac-builder.config.cjs --mac dmg --publish never"
@@ -22,11 +25,13 @@
   "dependencies": {
     "@resvg/resvg-js": "2.6.2",
     "@xmldom/xmldom": "0.9.12",
+    "ag-psd": "34.2.8",
     "color-string": "1.9.1",
     "electron-updater": "6.8.12",
     "fflate": "0.8.2",
     "gifenc": "1.0.3",
     "js-yaml": "4.3.2",
+    "paper": "0.12.18",
     "semver": "7.8.6",
     "svg-path-bbox": "2.1.0",
     "svgpath": "2.6.0"
@@ -45,13 +50,13 @@
   },
   "build": {
     "appId": "org.inkframe.workbench",
-    "beforePack": "./scripts/stage-mac-codex.cjs",
+    "beforePack": "./scripts/stage-codex.cjs",
     "directories": {
       "output": "dist"
     },
     "files": [
       "desktop/**",
-      "build/*.{js,css,html,png}",
+      "build/*.{js,css,html,png,jpg}",
       "build/project-icons/**",
       "package.json"
     ],
@@ -69,28 +74,29 @@
       "target": "nsis",
       "icon": "resources/branding/icon.ico",
       "signExecutable": false,
+      "artifactName": "闪帧Ai画师-${version}-Windows-${arch}.${ext}",
       "extraResources": [
         {
-          "from": "resources/codex-cli",
+          "from": "dist/codex-win32/${arch}",
           "to": "workbench/codex-cli"
         }
-      ],
-      "artifactName": "闪帧Ai画师-${version}-Windows-${arch}.${ext}"
+      ]
     },
     "mac": {
       "category": "public.app-category.graphics-design",
       "icon": "resources/branding/icon.icns",
+      "artifactName": "闪帧Ai画师-${version}-macOS-${arch}.${ext}",
       "extraResources": [
         {
-          "from": "dist/codex-macos/${arch}",
+          "from": "dist/codex-darwin/${arch}",
           "to": "workbench/codex-cli"
         }
-      ],
-      "artifactName": "闪帧Ai画师-${version}-macOS-${arch}.${ext}"
+      ]
     },
     "nsis": {
-      "oneClick": true,
-      "perMachine": false
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true
     }
   }
 }

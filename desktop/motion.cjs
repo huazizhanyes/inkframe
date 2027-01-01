@@ -132,6 +132,8 @@ function poseRoots(root, draft) {
 }
 
 function framePoses(draft) {
+  if (Array.isArray(draft.poseAt) && draft.poseAt.length > 0 && draft.poseAt.length <= 240 &&
+      draft.poseAt.every(index => Number.isInteger(index) && index >= 0)) return draft.poseAt;
   return Array.from({ length: frameCount }, (_, index) =>
     draft.eyes.length && index === blinkFrame ? 2 : Number(index >= poseFrames));
 }

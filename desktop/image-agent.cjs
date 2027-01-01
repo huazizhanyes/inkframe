@@ -1,3 +1,5 @@
+const { studioCaption } = require('./studio-templates.cjs');
+
 // Conversation context is rebuilt locally so switching providers never reuses their response IDs.
 const instructions = '你是闪帧图像创作助手。随用户语言交流，文字回复使用 Markdown。讨论构思、询问、要求先别画时，只用文字回答。明确要求画、按某方案执行、修改图片时，在本轮使用图像工具一次，不要用文字声称已画图。高清、修复、换色、增删细节都属于编辑。编辑时保持原图的主体、姿势、构图、背景和风格，只修改用户点名的内容。画幅、清晰度和画质要求用自然语言保留在生图提示词中，并沿用本对话仍然有效的要求。图号按本对话的成图顺序。底图优先顺序是本轮附件、用户指明的历史版本、最近成图、最近上传。';
 const nativeImageTool = { type: 'image_generation', model: 'gpt-image-2.6-flare' };
@@ -17,6 +19,8 @@ function imageSource(context) {
 }
 
 async function buildContext(turns, prompt, attachment, view, omitPreviousImages) {
+  const attachments = Array.isArray(attachment) ? attachment.filter(Boolean).slice(0, 5) : attachment ? [attachment] : [];
+  const sourceList = value => Array.isArray(value) ? value : value ? [value] : [];
   const refs = new Map();
   const messages = [];
   const catalog = [];
@@ -30,12 +34,16 @@ async function buildContext(turns, prompt, attachment, view, omitPreviousImages)
   }
   for (const turn of turns) {
     if (turn.status !== 'done') continue;
-    if (turn.source?.input && turn.source.id === turn.id) remember('upload' + ++uploads, turn.source, turn.prompt);
-    messages.push({ role: 'user', content: turn.prompt });
+    // Keep historical template choices as labels, not fresh instructions for every later image.
+    const caption = studioCaption(turn);
+    for (const source of sourceList(turn.source)) {
+      if (source.input && source.id === turn.id) remember('upload' + ++uploads, source, caption);
+    }
+    messages.push({ role: 'user', content: caption });
     let reply = turn.text || '';
     if (turn.ext) {
       const label = 'image' + ++images;
-      remember(label, { id: turn.id }, turn.renderPrompt || turn.prompt);
+      remember(label, { id: turn.id }, turn.template ? caption : turn.renderPrompt || turn.prompt);
       reply += '［已生成 ' + label + '］';
     }
     if (reply) messages.push({ role: 'assistant', content: reply });
@@ -54,12 +62,15 @@ async function buildContext(turns, prompt, attachment, view, omitPreviousImages)
   for (const label of [...new Set([previews[0], ...previews.slice(-3)])].filter(Boolean)) {
     content.push({ type: 'input_text', text: label }, { type: 'input_image', image_url: await view(refs.get(label)) });
   }
-  if (attachment) content.push({ type: 'input_text', text: 'attached（本轮指定的参考图）' }, { type: 'input_image', image_url: attachment });
+  attachments.forEach((image, index) => {
+    content.push({ type: 'input_text', text: 'attached' + (attachments.length > 1 ? (index + 1) : '') + '（本轮指定的参考图）' },
+      { type: 'input_image', image_url: image });
+  });
   content.push({ type: 'input_text', text: prompt });
-  const defaultSource = attachment ? 'attached' : [...refs.keys()].findLast(label => label.startsWith('image')) ?? previews.at(-1);
+  const defaultSource = attachments.length ? 'attached' : [...refs.keys()].findLast(label => label.startsWith('image')) ?? previews.at(-1);
   const request = prompt.replace(requestLead, '');
   const expectsEdit = !newImageRequest.test(request) && editRequest.test(request);
-  return { refs, defaultSource, expectsEdit, hasAttachment: Boolean(attachment), input: [...recent, { role: 'user', content }] };
+  return { refs, defaultSource, expectsEdit, hasAttachment: attachments.length > 0, input: [...recent, { role: 'user', content }] };
 }
 
 function unpack(result, chat) {
@@ -72,12 +83,14 @@ function unpack(result, chat) {
   const text = output.filter(item => item.type === 'message').flatMap(item => item.content || [])
     .map(part => part.text || part.refusal || '').join('');
   const image = output.find(item => item.type === 'image_generation_call' && item.result);
-  return { text, calls: output.filter(item => item.type === 'function_call'), image: image?.result, imageModel: image?.model,
+  return { text, output, model: result.model, effort: result.reasoning?.effort,
+    calls: output.filter(item => item.type === 'function_call'), image: image?.result, imageModel: image?.model,
+    ...(result.usage && { usage: result.usage }),
     imageAction: image?.action };
 }
 
 // Some Responses relays support streaming only, while others return a JSON response to the same request.
-async function readResult(response, chat, progress) {
+async function readResult(response, chat, progress, onEvent) {
   const max = 100 * 1024 * 1024;
   let bytes = 0;
   const decoder = new TextDecoder();
@@ -89,8 +102,9 @@ async function readResult(response, chat, progress) {
     if (!data) return;
     if (data === '[DONE]') { done = true; return; }
     const e = JSON.parse(data);
+    onEvent?.(e);
     if (e.error || e.type === 'response.failed' || e.type === 'response.incomplete') throw new Error(e.error?.message || e.response?.error?.message || '模型中断了本次对话。');
-    if (e.type === 'response.output_item.done' && e.item) finishedItems.set(e.output_index, e.item);
+    if (e.type === 'response.output_item.done' && e.item) finishedItems.set(e.output_index ?? finishedItems.size, e.item);
     if (e.type === 'response.completed') completed = e.response;
     if (!rendering && (e.type === 'response.output_item.added' && e.item?.type === 'image_generation_call' ||
       e.type === 'response.image_generation_call.in_progress' || e.type === 'response.image_generation_call.generating')) {
@@ -122,13 +136,23 @@ async function readResult(response, chat, progress) {
   pending += decoder.decode();
   if (!stream) {
     const data = JSON.parse(pending);
+    onEvent?.(data);
     if (data.error) throw new Error(data.error.message || '渠道返回错误。');
     return unpack(data, chat);
   }
   if (pending.trim()) frame(pending);
   if (chat && done) return { text, calls };
   if (completed) {
-    const output = completed.output?.length ? completed.output : [...finishedItems.values()];
+    const output = completed.output?.length ? [...completed.output] : [...finishedItems.values()];
+    // Some relays omit reasoning from the terminal envelope but deliver it in
+    // output_item.done. Restore its position without duplicating tool calls.
+    for (const [index, item] of finishedItems) {
+      if (item.type !== 'reasoning' || !item.encrypted_content) continue;
+      const at = output.findIndex((entry, i) => entry.type === 'reasoning'
+        && (entry.id && item.id ? entry.id === item.id : i === index));
+      if (at < 0) output.splice(index, 0, item);
+      else if (!output[at].encrypted_content) output[at] = item;
+    }
     const result = unpack({ ...completed, output }, false);
     if (!result.text) result.text = text;
     return result;
@@ -175,7 +199,7 @@ async function requestRelayAgent(options, useNativeImage) {
   if (!useNativeImage || options.context.defaultSource) return requestAgent(options);
   let capabilityError;
   try {
-    return await requestAgent({ ...options, nativeTool: nativeImageTool });
+    return await requestAgent({ ...options, nativeTool: { ...nativeImageTool, ...options.imageOptions } });
   } catch (error) {
     if (options.signal?.aborted || !unsupportedImageTool(error.message)) throw error;
     capabilityError = error;
@@ -188,10 +212,11 @@ async function requestRelayAgent(options, useNativeImage) {
 
 function renderRelayImage(options, prompt, imageUrl) {
   const content = [{ type: 'input_text', text: prompt }];
-  if (imageUrl) content.push({ type: 'input_image', image_url: imageUrl, detail: 'high' });
+  const images = Array.isArray(imageUrl) ? imageUrl : imageUrl ? [imageUrl] : [];
+  images.slice(0, 5).forEach(image => content.push({ type: 'input_image', image_url: image, detail: 'high' }));
   return requestAgent({
     ...options,
-    nativeTool: { ...nativeImageTool, action: imageUrl ? 'edit' : 'generate' },
+    nativeTool: { ...nativeImageTool, ...options.imageOptions, action: images.length ? 'edit' : 'generate' },
     forceImage: true,
     context: { input: [{ role: 'user', content }] },
   });

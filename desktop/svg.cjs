@@ -1,5 +1,6 @@
 const { DOMParser, XMLSerializer } = require('@xmldom/xmldom');
-const { absolutePath, cubicPath, pathData, transforms } = require('./vector.cjs');
+const { svgPathBbox } = require('svg-path-bbox');
+const { absolutePath, animatePath, cubicPath, pathData, transforms } = require('./vector.cjs');
 
 const svgLimit = 8 * 1024 * 1024;
 const svgNs = 'http://www.w3.org/2000/svg';
@@ -44,7 +45,7 @@ function layerDetails(parent, prefix) {
   });
 }
 
-function readSvg(source) {
+function parseSvg(source) {
   if (typeof source !== 'string' || Buffer.byteLength(source) > svgLimit) {
     throw new Error('SVG 文件超过 8 MB。');
   }
@@ -53,6 +54,59 @@ function readSvg(source) {
     .parseFromString(source.replace(/^\uFEFF/, ''), 'image/svg+xml');
   const root = document.documentElement;
   if (root?.localName !== 'svg' || root.namespaceURI !== svgNs) throw new Error('缺少原生 SVG 根元素。');
+  return root;
+}
+
+// Only a generated draft can opt in to this narrow repair. A unique paint
+// server and an editable layer may both be named e.g. "hair". Preserve the
+// layer ID and move only unambiguous paint references to a fresh gradient ID.
+function separatePaintIds(root) {
+  const byId = new Map();
+  for (const node of svgNodes(root)) {
+    const id = node.getAttribute('id');
+    if (!id) continue;
+    if (!byId.has(id)) byId.set(id, []);
+    byId.get(id).push(node);
+  }
+  const gradient = node => ['linearGradient', 'radialGradient'].includes(node.localName);
+  const renamed = new Map();
+  for (const [id, nodes] of byId) {
+    if (nodes.length !== 2 || !nodes.some(node => node.localName === 'g' && node.parentNode === root)) continue;
+    const paint = nodes.find(gradient);
+    if (!paint || paint.parentNode.localName !== 'defs' || !layerId.test(id)) continue;
+    let name = 'paint-' + id;
+    while (byId.has(name)) name = 'p-' + name;
+    byId.set(name, [paint]);
+    paint.setAttribute('id', name);
+    renamed.set(id, name);
+  }
+  if (!renamed.size) return;
+  for (const node of svgNodes(root)) {
+    for (const attr of Array.from(node.attributes)) {
+      const href = attr.localName === 'href' && gradient(node) && attr.value.trim().startsWith('#');
+      if (!href && !['fill', 'stroke'].includes(attr.localName)) continue;
+      const id = href ? attr.value.trim().slice(1) : localUrl.exec(attr.value.trim())?.[1];
+      if (renamed.has(id)) node.setAttributeNS(attr.namespaceURI, attr.name,
+        href ? '#' + renamed.get(id) : 'url(#' + renamed.get(id) + ')');
+    }
+  }
+  return new XMLSerializer().serializeToString(root.ownerDocument);
+}
+
+function generatedSvg(source) {
+  try { readSvg(source); }
+  catch (error) {
+    if (!error.duplicateId) throw error;
+    const fixed = separatePaintIds(parseSvg(source));
+    if (!fixed) throw error;
+    readSvg(fixed);
+    return fixed;
+  }
+  return source;
+}
+
+function readSvg(source) {
+  const root = parseSvg(source);
   const viewBox = root.getAttribute('viewBox')?.trim().split(/[\s,]+/).map(Number);
   if (viewBox?.length !== 4 || !viewBox.every(Number.isFinite) || viewBox[2] <= 0 || viewBox[3] <= 0) {
     throw new Error('SVG 需要有效的 viewBox。');
@@ -61,7 +115,7 @@ function readSvg(source) {
   const layers = [];
   let geometry = 0;
   const stack = [root];
-  for (const child of Array.from(document.childNodes)) {
+  for (const child of Array.from(root.ownerDocument.childNodes)) {
     if (child.nodeType === 7 && child.target !== 'xml') throw new Error('SVG 不能包含处理指令。');
   }
   while (stack.length) {
@@ -74,7 +128,11 @@ function readSvg(source) {
     if (shapes.has(node.localName)) geometry++;
     const id = node.getAttribute('id');
     if (id) {
-      if (ids.has(id)) throw new Error('SVG 存在重复 ID: ' + id);
+      if (ids.has(id)) {
+        const error = new Error('SVG 存在重复 ID: ' + id);
+        error.duplicateId = true;
+        throw error;
+      }
       ids.add(id);
     }
     for (const attr of Array.from(node.attributes)) {
@@ -300,13 +358,191 @@ function normalizePaths(root, viewBox, fixedSize) {
   }
 }
 
-function svgExport(info, layer, fixedSize) {
+// Animate imports a pattern painted with other patterns as a checkerboard.
+// For full-tile overlays, paint the same outline with each texture instead.
+// The inner textures repeat continuously rather than restarting at tile edges.
+function animatePatternLayers(root) {
+  const patterns = new Map(Array.from(root.getElementsByTagNameNS(svgNs, 'pattern'))
+    .map(node => [node.getAttribute('id'), node]).filter(([id]) => id));
+  const composites = new Map();
+  if (patterns.size < 2) return composites;
+  const tileAttrs = new Set(['id', 'x', 'y', 'width', 'height', 'patternUnits', 'patternContentUnits']);
+  const rectAttrs = new Set(['x', 'y', 'width', 'height', 'fill', 'opacity', 'fill-opacity', 'stroke']);
+  const length = (node, key) => Number(node.getAttribute(key)?.trim().replace(/px$/, '') ?? 0);
+  const plain = (node, attrs) => Array.from(node.attributes).every(attr => attrs.has(attr.name))
+    && length(node, 'x') === 0 && length(node, 'y') === 0;
+  for (const [id, tile] of patterns) {
+    if (tile.getAttribute('patternUnits') !== 'userSpaceOnUse' || !plain(tile, tileAttrs)
+      || (tile.getAttribute('patternContentUnits') ?? 'userSpaceOnUse') !== 'userSpaceOnUse') continue;
+    const parts = childElements(tile);
+    if (!parts.length || parts.length > 16) continue;
+    const coversTile = part => {
+      const inner = patterns.get(localUrl.exec(part.getAttribute('fill')?.trim())?.[1]);
+      return inner && inner !== tile && inner.getAttribute('patternUnits') === 'userSpaceOnUse'
+        && part.localName === 'rect' && plain(part, rectAttrs) && !childElements(part).length
+        && (part.getAttribute('stroke') ?? 'none') === 'none'
+        && ['width', 'height'].every(key => length(tile, key) > 0 && length(tile, key) === length(part, key));
+    };
+    if (parts.every(coversTile)) composites.set(id, { tile, parts });
+  }
+  return composites;
+}
+
+function flattenAnimatePatterns(root, composites) {
+  if (!composites.size) return;
+
+  const changed = new Set();
+  const stack = [{ node: root, fillOpacity: '1', stroke: 'none' }];
+  let extraBytes = 0, extraPaths = 0;
+  while (stack.length) {
+    const state = stack.pop();
+    const { node } = state;
+    const inherited = (name, value) => {
+      const attr = node.getAttribute(name)?.trim();
+      return !attr || attr === 'inherit' ? value : attr;
+    };
+    const fill = inherited('fill', state.fill);
+    const fillOpacity = inherited('fill-opacity', state.fillOpacity);
+    const stroke = inherited('stroke', state.stroke);
+    if (['g', 'svg', 'defs', 'symbol'].includes(node.localName)) {
+      for (const child of childElements(node)) stack.push({ node: child, fill, fillOpacity, stroke });
+      continue;
+    }
+    const id = localUrl.exec(fill)?.[1];
+    const parts = composites.get(id)?.parts;
+    if (!parts || node.localName !== 'path' || !node.getAttribute('d') || node.hasAttribute('paint-order')) continue;
+    const data = node.getAttribute('d');
+    const paths = parts.length + Number(stroke !== 'none');
+    extraBytes += Buffer.byteLength(data) * (paths - 1);
+    extraPaths += paths;
+    if (extraBytes > svgLimit || extraPaths > 100000) throw new Error('Animate 兼容导出的图案数据过多。');
+    // Composite the fills before applying opacity, then draw the original stroke once.
+    const group = root.ownerDocument.createElementNS(svgNs, 'g');
+    for (const attr of Array.from(node.attributes)) {
+      if (!['d', 'fill', 'fill-opacity'].includes(attr.name)) group.setAttributeNS(attr.namespaceURI, attr.name, attr.value);
+    }
+    for (const child of Array.from(node.childNodes)) group.appendChild(child);
+    let paints = group;
+    if (fillOpacity !== '1') {
+      paints = group.appendChild(root.ownerDocument.createElementNS(svgNs, 'g'));
+      paints.setAttribute('opacity', fillOpacity);
+      paints.setAttribute('fill-opacity', '1');
+    }
+    for (const part of parts) {
+      const path = root.ownerDocument.createElementNS(svgNs, 'path');
+      path.setAttribute('d', data);
+      path.setAttribute('fill', part.getAttribute('fill'));
+      if (stroke !== 'none') path.setAttribute('stroke', 'none');
+      for (const key of ['opacity', 'fill-opacity']) {
+        if (part.hasAttribute(key)) path.setAttribute(key, part.getAttribute(key));
+      }
+      paints.appendChild(path);
+    }
+    if (stroke !== 'none') {
+      const outline = root.ownerDocument.createElementNS(svgNs, 'path');
+      outline.setAttribute('d', data);
+      outline.setAttribute('fill', 'none');
+      group.appendChild(outline);
+    }
+    node.parentNode.replaceChild(group, node);
+    changed.add(id);
+  }
+  for (const { target } of references(root)) changed.delete(target);
+  for (const id of changed) {
+    const { tile } = composites.get(id);
+    tile.parentNode.removeChild(tile);
+  }
+}
+
+const gradientKeys = ['x1', 'y1', 'x2', 'y2'];
+
+function animateGradientLine(gradient, data) {
+  const relative = gradient.getAttribute('gradientUnits') !== 'userSpaceOnUse';
+  let [x1, y1, x2, y2] = gradientKeys.map(key => {
+    const raw = gradient.getAttribute(key)?.trim();
+    if (raw == null) return key === 'x2' ? (relative ? 1 : NaN) : 0;
+    if (relative && raw.endsWith('%')) return Number(raw.slice(0, -1)) / 100;
+    return Number(relative ? raw : raw.replace(/px$/, ''));
+  });
+  if (y1 === y2 || ![x1, y1, x2, y2].every(Number.isFinite)) return null;
+  const [left, top, right, bottom] = svgPathBbox(data);
+  const w = right - left, h = bottom - top;
+  if (!(w > 0 && h > 0)) return null;
+  if (relative) {
+    // On a non-square box it is the gradient normal, not the endpoints,
+    // that scales inversely with each axis. Preserve the stop positions.
+    const dx = x2 - x1, dy = y2 - y1;
+    const scale = (dx ** 2 + dy ** 2) / ((dx / w) ** 2 + (dy / h) ** 2);
+    x1 = left + w * x1;
+    y1 = top + h * y1;
+    x2 = x1 + dx * scale / w;
+    y2 = y1 + dy * scale / h;
+  }
+  // Animate mirrors the vertical component about each shape's own bounds.
+  const line = [x1, top + bottom - y1, x2, top + bottom - y2].map(v => Number(v.toFixed(6)));
+  return line.every(Number.isFinite) && line[1] !== line[3] ? line : null;
+}
+
+function compensateAnimateFills(root, ids) {
+  const gradients = new Map();
+  for (const g of Array.from(root.getElementsByTagNameNS(svgNs, 'linearGradient'))) {
+    const id = g.getAttribute('id');
+    if (!id || id.startsWith('inkframe-animate-fill-') || g.hasAttribute('gradientTransform')
+      || g.hasAttribute('href') || g.hasAttributeNS(xlinkNs, 'href')) continue;
+    gradients.set(id, g);
+  }
+  if (!gradients.size) return;
+  const copies = new Map();
+  const sizes = new Map();
+  const serializer = new XMLSerializer();
+  let bytes = 0, index = 0;
+  const stack = [{ node: root, fill: null }];
+  while (stack.length) {
+    const { node, fill } = stack.pop();
+    const paint = node.getAttribute('fill')?.trim();
+    const inherited = !paint || paint === 'inherit' ? fill : localUrl.exec(paint)?.[1];
+    if (node.localName === 'g' || node.localName === 'svg') {
+      for (const child of childElements(node).reverse()) stack.push({ node: child, fill: inherited });
+      continue;
+    }
+    const source = gradients.get(inherited);
+    if (!source || node.localName !== 'path' || !node.getAttribute('d')) continue;
+    const line = animateGradientLine(source, node.getAttribute('d'));
+    if (!line) continue;
+    const key = inherited + ':' + line.join(',');
+    let id = copies.get(key);
+    if (!id) {
+      if (!sizes.has(source)) sizes.set(source, Buffer.byteLength(serializer.serializeToString(source)));
+      bytes += sizes.get(source);
+      if (bytes > svgLimit) throw new Error('Animate 兼容导出的渐变数据超过 8 MB。');
+      do { id = 'inkframe-animate-fill-' + ++index; } while (ids.has(id));
+      ids.add(id);
+      const copy = source.cloneNode(true);
+      for (const child of Array.from(copy.getElementsByTagName('*'))) child.removeAttribute('id');
+      copy.setAttribute('id', id);
+      copy.setAttribute('gradientUnits', 'userSpaceOnUse');
+      gradientKeys.forEach((name, i) => copy.setAttribute(name, line[i]));
+      source.parentNode.appendChild(copy);
+      copies.set(key, id);
+    }
+    node.setAttribute('fill', 'url(#' + id + ')');
+  }
+}
+
+function svgExport(info, layer, fixedSize, recoverForAnimate = false) {
   const selected = layer ? readSvg(selectLayers(info.root, new Set([layer]))) : info;
   const copy = selected.root.cloneNode(true);
   validateExportReferences(copy, info.root);
   for (const node of Array.from(copy.getElementsByTagNameNS(svgNs, 'path'))) {
     try {
-      const path = absolutePath(node.getAttribute('d') ?? '', true);
+      const data = node.getAttribute('d') ?? '';
+      let path;
+      try { path = absolutePath(data, true); }
+      catch (error) {
+        if (!recoverForAnimate) throw error;
+        node.setAttribute('d', animatePath(data).toString());
+        continue;
+      }
       if (path.err) node.setAttribute('d', path.toString());
     }
     catch (error) { throw new Error('SVG 导出遇到无效路径。' + error.message, { cause: error }); }
@@ -319,7 +555,7 @@ function svgExport(info, layer, fixedSize) {
 
 // Some SVG importers skip <use>. Keep the referenced shapes editable and
 // preserve the instance's inherited paint and transform on its wrapper.
-function animateSvg(info, layer, fixedSize) {
+function animateSvg(info, layer, fixedSize, mode) {
   const { root } = info;
   const document = root.ownerDocument;
   const copy = root.cloneNode(true);
@@ -374,7 +610,7 @@ function animateSvg(info, layer, fixedSize) {
     if (clipping && (!shapes.has(target.localName) || target.localName === 'use')) {
       throw new Error('Animate 兼容导出的裁切路径只能直接引用基本图形或文字。');
     }
-    if (chain.length >= 32 || ++references > 4096) throw new Error('Animate 兼容导出的图形引用过多。');
+    if (chain.length >= 32 || ++references > 8192) throw new Error('Animate 兼容导出的图形引用过多。');
     if (!sizes.has(id)) sizes.set(id, Buffer.byteLength(serializer.serializeToString(target)));
     clonedBytes += sizes.get(id);
     clonedElements += 1 + target.getElementsByTagName('*').length;
@@ -450,7 +686,13 @@ function animateSvg(info, layer, fixedSize) {
   }
   expandTree(copy, []);
   validateExportReferences(copy, root);
+  if (mode === 'fla') require('./animate-cut.cjs').outlineText(copy);
+  if (mode) require('./animate-cut.cjs').cutArtwork(copy);
+  if (mode === 'fla') return copy;
+  const composites = animatePatternLayers(copy);
   normalizePaths(copy, info.viewBox, fixedSize);
+  flattenAnimatePatterns(copy, composites);
+  compensateAnimateFills(copy, ids);
   svg11(copy, info.viewBox, fixedSize);
   const output = serializer.serializeToString(copy);
   readSvg(output);
@@ -555,4 +797,4 @@ function checkSkinBase({ root, viewBox }) {
   }
 }
 
-module.exports = { readSvg, previewSvg, layerDetails, selectLayers, exportDetails, svgExport, animateSvg, editLayers, checkLayerEdit, checkReferenceRepair, checkSkinBase };
+module.exports = { readSvg, generatedSvg, previewSvg, layerDetails, selectLayers, validateExportReferences, exportDetails, svgExport, animateSvg, editLayers, checkLayerEdit, checkReferenceRepair, checkSkinBase };

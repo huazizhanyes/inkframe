@@ -56,11 +56,49 @@ function absolutePath(data, allowIncompleteClose = false) {
     // Ignore an incomplete trailing command before Z. SVG renderers keep the
     // valid path prefix, and filling that open subpath closes it implicitly.
   }
+  return toAbsolute(path);
+}
+
+function toAbsolute(path) {
   path.abs().unshort();
   if (path.segments.some(segment => !segment.slice(1).every(Number.isFinite))) {
     throw new Error('路径坐标超出有效范围。');
   }
   return path;
+}
+
+function animatePath(data) {
+  let path = svgpath(data);
+  if (!path.err) return toAbsolute(path);
+
+  // Commas separate numbers; replacing them with spaces also fixes stray
+  // commas next to commands without merging adjacent coordinates.
+  const cleaned = data.replace(/[,，]/g, ' ').replace(/[−－]/g, '-');
+  if (cleaned !== data) path = svgpath(cleaned);
+  if (path.err) {
+    const offset = Number(/at pos (\d+)\)$/.exec(path.err)?.[1]);
+    if (!Number.isInteger(offset) || !path.segments.length) throw new Error(path.err);
+    const rest = cleaned.slice(offset);
+    const trailingClose = /^z\s*$/i.test(rest);
+    if (!trailingClose && !/^SvgPath: (param should start|missed param)/.test(path.err)) throw new Error(path.err);
+
+    // svgpath retains complete parameter groups. Resume at an explicit
+    // command, never guessing the missing endpoint or closing a broken tail.
+    if (rest && !trailingClose) {
+      // A broken move has no known origin. Don't join two separate contours.
+      if (!/^[mlhvcsqtaz]/i.test(rest) || /m\s*(?:[+\d.e-]+\s*)?$/i.test(cleaned.slice(0, offset))) {
+        throw new Error(path.err);
+      }
+      const tail = svgpath('M0 0 ' + rest);
+      if (tail.err) throw new Error(path.err);
+      // Discard the parser-only move before resolving relative coordinates.
+      path.segments = path.segments.concat(tail.segments.slice(1));
+    }
+  }
+  if (!path.segments.some(([command]) => /[lhvcsqta]/i.test(command))) {
+    throw new Error('路径缺少完整的绘制坐标。');
+  }
+  return toAbsolute(path);
 }
 
 function normalizedPath(data, matrix) {
@@ -123,7 +161,7 @@ function cubicArc(x, y, [rx, ry, angle, large, sweep, endX, endY], tolerance) {
 function cubicPath(data, tolerance = .01, compact = false) {
   // Round generated controls only, never endpoints. Respect magnification.
   const digits = Math.min(15, Math.max(3, Math.ceil(-Math.log10(tolerance / 50))));
-  const path = absolutePath(data, true);
+  const path = animatePath(data);
   const commands = [];
   path.iterate(([command, ...values], _index, x, y) => {
     if (!'MLHVQCAZ'.includes(command)) throw new Error('暂不支持路径指令 ' + command + '。');
@@ -155,4 +193,4 @@ function paintColor(raw) {
   return { hex: '#' + hex, alpha: channels[3] };
 }
 
-module.exports = { children, number, pathData, absolutePath, normalizedPath, cubicPath, paintColor, transforms };
+module.exports = { children, number, pathData, absolutePath, animatePath, normalizedPath, cubicPath, paintColor, transforms };

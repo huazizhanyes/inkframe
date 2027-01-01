@@ -110,11 +110,12 @@ jobs:
             spctl --assess --type execute --verbose=2 "$INKFRAME_TEST_APP"
           fi
           export INKFRAME_TEST_CODEX="$INKFRAME_TEST_APP/Contents/Resources/workbench/codex-cli/bin/codex"
+          export INKFRAME_TEST_BIN=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$INKFRAME_TEST_APP/Contents/Info.plist")
           expected_arch="$TARGET_ARCH"
           if [[ "$TARGET_ARCH" == x64 ]]; then expected_arch=x86_64; fi
+          lipo "$INKFRAME_TEST_APP/Contents/MacOS/$INKFRAME_TEST_BIN" -verify_arch "$expected_arch"
           test "$(lipo -archs "$INKFRAME_TEST_CODEX")" = "$expected_arch"
-          test "$("$INKFRAME_TEST_CODEX" --version)" = "codex-cli 0.172.0"
-          export INKFRAME_TEST_BIN=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$INKFRAME_TEST_APP/Contents/Info.plist")
+          test "$("$INKFRAME_TEST_CODEX" --version)" = "codex-cli 0.180.0"
           node <<'JS'
           const assert = require('node:assert/strict');
           const fs = require('node:fs/promises');
@@ -129,6 +130,7 @@ jobs:
             await fs.mkdir(codexHome);
             const env = { ...process.env, CODEX_HOME: codexHome };
             delete env.CODEX_CLI_PATH;
+            delete env.CODEX_APP_RUNTIME_CLI_PATH;
             const app = await _electron.launch({ executablePath, env, args: ['--user-data-dir=' + profile] });
             try {
               const feed = require('./desktop/update-config.cjs').genericUpdateProvider(process.env.INKFRAME_MAC_UPDATE_URL);
@@ -141,10 +143,16 @@ jobs:
               await page.getByRole('heading', { name: '橘子微笑' }).waitFor();
               assert.equal(await page.evaluate(() => document.documentElement.dataset.platform), 'darwin');
               const status = await page.evaluate(() => window.workbench.status());
-              assert.ok(status.cli?.file, 'The bundled Codex CLI was not detected');
+              assert.equal(status.cli?.bundled, true, status.error);
               assert.equal(await fs.realpath(status.cli.file), await fs.realpath(process.env.INKFRAME_TEST_CODEX));
-              assert.equal(status.cli.version, '0.172.0');
+              assert.equal(status.cli.version, '0.180.0');
               assert.equal(status.state, 'credentials', status.error);
+              await page.getByRole('button', { name: '连接设置', exact: true }).click();
+              assert.equal(status.provider.kind, 'local');
+              assert.equal(status.provider.relayEnabled, true);
+              await page.getByRole('button', { name: '绘制连接', exact: true }).waitFor();
+              await page.getByRole('button', { name: '配置中转站', exact: true }).waitFor();
+              await page.getByRole('button', { name: '关闭', exact: true }).click();
               const rendered = await app.evaluate(async ({ app }) => {
                 const { createRequire } = process.getBuiltinModule('node:module');
                 const path = process.getBuiltinModule('node:path');
@@ -164,10 +172,10 @@ jobs:
               await app.evaluate(({ dialog }, filePath) => {
                 dialog.showSaveDialog = async () => ({ canceled: false, filePath });
               }, target);
-              await page.getByRole('button', { name: '导出 SVG', exact: true }).click();
-              const exportDialog = page.getByRole('dialog', { name: '导出 SVG' });
-              assert.ok(await exportDialog.getByRole('radio', { name: 'SVG 1.1', exact: true }).isChecked());
-              await exportDialog.getByRole('button', { name: '导出', exact: true }).click();
+              await page.getByRole('button', { name: '导出作品', exact: true }).click();
+              const exportDialog = page.getByRole('dialog', { name: '导出作品' });
+              await exportDialog.getByRole('radio', { name: 'SVG 1.1' }).check();
+              await exportDialog.getByRole('button', { name: '导出 SVG 1.1', exact: true }).click();
               await page.getByText('SVG 已导出').waitFor();
               assert.match(await fs.readFile(target, 'utf8'), /<svg[ >]/);
             } finally {

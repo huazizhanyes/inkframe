@@ -1,3 +1,12 @@
+// Keep a separate conversation on each connection. A pending turn always
+// stays bound to its original thread, even after changing providers.
+function drawingProjectForProvider(project, provider) {
+  const previous = project.drawingThread;
+  if (!previous || (previous.provider ?? 'local') === provider || project.drawingRetry?.thread) return project;
+  const archived = (project.drawingThreads ?? []).filter(thread => thread.id !== previous.id);
+  return { ...project, drawingThread: undefined, drawingThreads: [...archived, previous] };
+}
+
 function legacyDrawingThreads(project) {
   const known = new Map((project.drawingThreads ?? []).map(thread => [thread.id, thread]));
   for (const version of project.versions ?? []) {
@@ -16,7 +25,8 @@ function legacyDrawingThreads(project) {
 async function openDrawingThread(server, project, provider, context, loaded, tool, chooseLegacy) {
   let saved = project.drawingThread;
   if (!saved) {
-    const known = legacyDrawingThreads(project);
+    const known = legacyDrawingThreads(project).filter(thread =>
+      !thread.superseded && (thread.provider ?? 'local') === provider || thread.id === project.drawingRetry?.thread);
     const unfinished = known.find(thread => thread.id === project.drawingRetry?.thread);
     const main = known.filter(thread => thread.branch === false);
     saved = unfinished ?? (main.length === 1 ? main[0] : known.length === 1 ? known[0] : null);
@@ -113,4 +123,4 @@ async function readDrawingHistory(server, threadId) {
   return { ...thread, turns };
 }
 
-module.exports = { openDrawingThread, readDrawingHistory, pendingDrawingTurn };
+module.exports = { drawingProjectForProvider, openDrawingThread, readDrawingHistory, pendingDrawingTurn };

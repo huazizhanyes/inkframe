@@ -1,5 +1,5 @@
 .modal.work-dialog.task-center { width: min(640px, 94vw); overflow: hidden; }
-.task-filters { display: flex; gap: 4px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.task-filters { display: flex; flex-wrap: wrap; gap: 4px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
 .task-filters button { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 6px; font-size: 13px; color: var(--muted); }
 .task-filters small, .storage-option small { font-variant-numeric: tabular-nums; }
 .task-filters button:hover, .task-row:hover, .storage-option:hover, button.queue-summary:hover { background: var(--hover); }
@@ -13,6 +13,7 @@
 .state-0 .task-state, .storage-summary strong { color: var(--green); }
 .state-1 .task-state { margin-left: 0; }
 .state-3 .task-state, .draft-storage [role=alert] { color: #ce5546; }
+.state-5 .task-state { color: #a46a12; }
 .task-link { display: grid; flex: 1; min-width: 0; gap: 3px; text-align: left; padding: 6px 0; }
 .task-link strong, .task-link small, .storage-option span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .task-link strong { font-weight: 600; font-size: 13px; }

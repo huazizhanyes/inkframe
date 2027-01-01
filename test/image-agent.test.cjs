@@ -38,6 +38,16 @@ test('separates spoken proposals, generated versions and user uploads, and honor
   assert(!detached.input.at(-1).content.some(p => p.type === 'input_image'));
 });
 
+test('previous template instructions do not leak into later image requests or the catalog', async () => {
+  const prompt = '长篇排版规则和画风细节';
+  const template = { extra: '古镇', style: '国风动画', setting: { name: '五视角设定图' } };
+  const turn = { ...history[1], prompt, template, renderPrompt: '编辑原图。' + prompt };
+  const context = await buildContext([turn], '画一幅街景', null, view, false);
+  assert.equal(context.input[0].content, '古镇 · 国风动画 · 五视角设定图');
+  assert.doesNotMatch(JSON.stringify(context.input), /长篇排版规则/);
+  assert.equal(context.input.at(-1).content.at(-1).text, '画一幅街景');
+});
+
 test('mixed Chat Completions accepts fragmented tool calls and selects the first of two images', async t => {
   const context = await contextFor();
   let observed;
@@ -160,4 +170,23 @@ test('temporary relay failures surface without another image request', async t =
   });
   await assert.rejects(requestRelayAgent({ ...baseOptions, base, context, protocol: 'responses' }, true), /temporarily not available/);
   assert.equal(requests, 1);
+});
+
+test('image context keeps up to five attached references as separate image inputs', async () => {
+  const context = await buildContext([
+    { status: 'done', id: 'upload-turn', prompt: '上传了两张参考图', source: [
+      { id: 'upload-turn', input: true }, { id: 'upload-turn', input: true, index: 1 },
+    ] },
+  ], '把两张图融合成一张海报', [
+    'data:image/png;base64,one', 'data:image/jpeg;base64,two', 'data:image/webp;base64,three',
+  ], async source => 'thumb:' + (source.index ?? 0), false);
+
+  assert.equal(context.hasAttachment, true);
+  assert.equal(context.defaultSource, 'attached');
+  assert.deepEqual([...context.refs.keys()], ['upload1', 'upload2']);
+  const content = context.input.at(-1).content;
+  assert.deepEqual(content.filter(part => part.type === 'input_image').map(part => part.image_url), [
+    'thumb:0', 'thumb:1', 'data:image/png;base64,one', 'data:image/jpeg;base64,two', 'data:image/webp;base64,three',
+  ]);
+  assert.equal(content.filter(part => part.type === 'input_image').length, 5);
 });

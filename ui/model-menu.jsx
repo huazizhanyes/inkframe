@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, ChevronRight, Settings2 } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, LockKeyhole, Settings2 } from 'lucide-react';
 import { defaultEffort, effortLabels, modelEfforts } from '../desktop/reasoning.cjs';
 import { modelLabel } from './settings.jsx';
 
@@ -9,7 +9,7 @@ function ModelGlyph({ small = false }) {
   </span>;
 }
 
-export function ModelMenu({ models, selected, effort, savedEfforts, loading, disabled, choose, manage }) {
+export function ModelMenu({ relay, models, selected, effort, savedEfforts, loading, disabled, locked = false, choose, manage }) {
   const [activeModel, setActiveModel] = useState('');
   const [submenuSide, setSubmenuSide] = useState('right');
   const [submenuTop, setSubmenuTop] = useState(0);
@@ -24,7 +24,7 @@ export function ModelMenu({ models, selected, effort, savedEfforts, loading, dis
   const focusModel = useRef(false);
   const candidate = models.find(item => item.id === activeModel);
   const options = candidate ? modelEfforts(candidate) : [];
-  const remembered = savedEfforts?.[activeModel];
+  const remembered = activeModel === selected?.id ? effort : savedEfforts?.[activeModel];
   const preferred = options.includes(remembered) ? remembered
     : options.includes(defaultEffort) ? defaultEffort : null;
 
@@ -41,7 +41,7 @@ export function ModelMenu({ models, selected, effort, savedEfforts, loading, dis
   }
 
   function openMenu() {
-    setActiveModel('');
+    setActiveModel(locked ? selected?.id ?? '' : '');
     setOpen(true);
   }
 
@@ -74,7 +74,14 @@ export function ModelMenu({ models, selected, effort, savedEfforts, loading, dis
       }
       return;
     }
-    if (!submenu.current || !modelMenu.current) return;
+    if (!submenu.current) return;
+    if (!modelMenu.current) {
+      if (document.activeElement === trigger.current) {
+        const checked = submenu.current.querySelector('[aria-checked="true"]');
+        (checked ?? submenu.current.querySelector('button:not(:disabled)'))?.focus();
+      }
+      return;
+    }
     const button = modelButtons.current.get(candidate.id);
     const panelRect = modelMenu.current.getBoundingClientRect();
     const anchorRect = button?.getBoundingClientRect();
@@ -133,7 +140,7 @@ export function ModelMenu({ models, selected, effort, savedEfforts, loading, dis
     if (event.key === 'Escape') {
       event.preventDefault();
       close(true);
-    } else if (event.key === 'ArrowLeft') {
+    } else if (event.key === 'ArrowLeft' && !locked) {
       event.preventDefault();
       const id = activeModel;
       focusModel.current = id;
@@ -150,9 +157,9 @@ export function ModelMenu({ models, selected, effort, savedEfforts, loading, dis
       if (open && event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) close();
     }}>
     <button className="model-trigger" type="button" ref={trigger} disabled={disabled}
-      aria-label="Codex 模型与推理" aria-haspopup="menu" aria-expanded={open}
-      aria-controls={open ? 'codex-model-menu' : undefined}
-      title={selected ? [modelLabel(selected), effortLabels[effort]].filter(Boolean).join(' · ') : undefined}
+      aria-label={relay ? '中转站模型与推理' : 'Codex 模型与推理'} aria-haspopup="menu" aria-expanded={open}
+      aria-controls={open ? locked ? 'codex-model-effort-menu' : 'codex-model-menu' : undefined}
+      title={selected ? [modelLabel(selected), effortLabels[effort], locked && '项目模型已锁定'].filter(Boolean).join(' · ') : undefined}
       onClick={() => open ? close() : openMenu()}
       onKeyDown={event => {
         if (event.key === 'ArrowDown' && !open) {
@@ -166,10 +173,10 @@ export function ModelMenu({ models, selected, effort, savedEfforts, loading, dis
       <ModelGlyph/>
       <span className="model-trigger-label">{selected ? modelLabel(selected) : loading ? '读取模型…' : '选择模型与推理'}</span>
       {effort && <span className="model-trigger-effort">{effortLabels[effort]}</span>}
-      <ChevronDown size={14} aria-hidden="true"/>
+      {locked ? <LockKeyhole size={13} aria-label="项目模型已锁定"/> : <ChevronDown size={14} aria-hidden="true"/>}
     </button>
-    {open && <div className="model-popover">
-      <div className="model-list" id="codex-model-menu" role="menu" aria-label="选择 Codex 模型"
+    {open && <div className={'model-popover' + (locked ? ' model-popover-locked' : '')}>
+      {!locked && <div className="model-list" id="codex-model-menu" role="menu" aria-label={relay ? '选择中转站模型' : '选择 Codex 模型'}
         ref={modelMenu} onKeyDown={navigateModels}>
         <div className="model-menu-caption" role="presentation">选择模型</div>
         {models.map(item => <button key={item.id} className="model-option" type="button"
@@ -195,8 +202,9 @@ export function ModelMenu({ models, selected, effort, savedEfforts, loading, dis
         }}>
           <Settings2 size={15} aria-hidden="true"/>管理显示模型…
         </button>
-      </div>
+      </div>}
       {candidate && <div className="model-submenu" role="menu"
+        id={locked ? 'codex-model-effort-menu' : undefined}
         aria-label={modelLabel(candidate) + ' 推理程度'} ref={submenu}
         data-side={submenuSide} style={{ top: submenuTop }}
         onKeyDown={navigateEfforts}>
@@ -204,7 +212,7 @@ export function ModelMenu({ models, selected, effort, savedEfforts, loading, dis
           <ModelGlyph small/>
           <span>{modelLabel(candidate)}</span>
         </div>
-        <div className="model-menu-caption" role="presentation">推理程度</div>
+        <div className="model-menu-caption" role="presentation">{locked ? '模型已锁定 · 推理程度' : '推理程度'}</div>
         {options.map(value => <button key={value} className="model-option" type="button"
           role="menuitemradio" tabIndex={-1} aria-checked={value === preferred} onClick={() => {
             choose(candidate.id, value);

@@ -1,0 +1,60 @@
+.drawing-overlay, .resting-pen {
+  position: absolute;
+  pointer-events: none;
+  user-select: none;
+  --pen-lift: 0;
+  --pen-tilt: 38deg;
+}
+.drawing-overlay { inset: 0; }
+.drawing-pen, .resting-pen {
+  position: absolute;
+  width: 0;
+  height: 0;
+  transform-origin: 0 0;
+}
+.drawing-pen { top: 0; left: 0; animation: pen-enter .2s ease-out; }
+.drawing-pen[data-resting="true"] {
+  top: auto; left: auto;
+  bottom: calc(16px * var(--pen-scale)); right: calc(40px * var(--pen-scale));
+  transform: scale(var(--pen-scale));
+}
+.resting-pen { right: 48px; bottom: 33px; }
+.drawing-pen .drawing-stylus, .resting-pen .drawing-stylus {
+  position: absolute;
+  left: -8px;
+  bottom: -.8px;
+  overflow: visible;
+  transform-origin: center 50.4px;
+  transform: translateY(calc(-7px * var(--pen-lift))) rotate(var(--pen-tilt));
+  filter: drop-shadow(1px 2px 1.5px #23193850);
+}
+.drawing-pen i {
+  position: absolute;
+  inset: -3px;
+  border: 1px solid white;
+  border-radius: 50%;
+  background: var(--pen-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--pen-accent) 32%, transparent), 0 0 9px var(--pen-accent);
+  opacity: calc(1 - var(--pen-lift));
+}
+.drawing-pen[data-resting="true"] i { display: none; }
+.resting-pen .drawing-stylus, .drawing-pen[data-resting="true"] .drawing-stylus { opacity: .8; animation: pen-idle 2.6s ease-in-out infinite alternate; }
+.drawing-highlight { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.drawing-highlight polyline {
+  fill: none; stroke: var(--pen-accent); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
+  vector-effect: non-scaling-stroke; stroke-dasharray: 1; animation: region-trace 1.2s ease-out both;
+  filter: drop-shadow(0 0 1px #fffc);
+}
+.panning .drawing-overlay { visibility: hidden; }
+@keyframes region-trace {
+  from { opacity: 0; stroke-dashoffset: 1; }
+  20% { opacity: .92; }
+  60% { opacity: .8; stroke-dashoffset: 0; }
+  to { opacity: 0; stroke-dashoffset: 0; }
+}
+@keyframes pen-idle { to { transform: translateY(-4px) rotate(32deg); } }
+@keyframes pen-enter { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .drawing-overlay, .resting-pen { display: none; }
+  .drawing-highlight polyline, .drawing-pen, .drawing-pen .drawing-stylus, .resting-pen .drawing-stylus { animation: none; }
+}

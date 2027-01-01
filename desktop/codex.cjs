@@ -44,10 +44,11 @@ async function imageCatalog(cwd, home, load) {
   } finally { await fs.rm(temp, { force: true }).catch(() => {}); }
   return file;
 }
-const cliVersion = '0.172.0';
+const cliVersion = '0.180.0';
+const developmentBundle = [cliVersion, process.platform, process.arch].join('-');
 const windowsPackages = {
-  x64: '48pULjlTwpBZ/TfbOnpnmloHaTQAYELbaiKHEX7qmrtLFIcnPigaNN3omyetPdAuvrRXrmNFRlKfvQme19ZmRA==',
-  arm64: 'lO+hS8rLV3xS5ZZZCBVfPTAqpI1VENId12qhzZ1jNPUBSzKQBOGKs+GHNplak1RHXXXpgK9UHkPQ3A2IvQ8lJg==',
+  x64: 'd2lvL89PG2IqUOoF66EeGOUP9swhXcXDrjcEUqf0oEwa6jUWbGGpi6pnZWugr4UsqsHNcPgMlA5JnHINRH6g0Q==',
+  arm64: 'Xgm/yL/aXoyP3AGMPKCGf7n0MK6svAjEr9KZCjodbGnhESTLEpxgw13Qotc4swycbqmRVLOTMvArq/jrVOFbcw==',
 };
 
 async function findExecutable(folder) {
@@ -61,23 +62,51 @@ async function findExecutable(folder) {
   return null;
 }
 
-async function locateCli(runtime, configured) {
-  const bundled = await findExecutable(path.join(runtime, 'codex-' + cliVersion));
-  const executableName = process.platform === 'win32' ? 'codex.exe' : 'codex';
-  const candidates = [configured, bundled, process.env.CODEX_CLI_PATH, executableName];
+async function locateCli(runtime, configured, resources) {
+  const windows = process.platform === 'win32';
+  const executableName = windows ? 'codex.exe' : 'codex';
+  // The same executable handles ChatGPT and relay accounts. A system CLI
+  // or a remembered download must not silently override the shipped one.
+  if (resources) {
+    // Development builds can coexist with an older, still-running workbench.
+    for (const folder of [developmentBundle, '']) {
+      const file = path.join(resources, 'codex-cli', folder, 'bin', executableName);
+      try {
+        const { stdout } = await execute(file, ['--version'], { windowsHide: true, timeout: 5000 });
+        if (stdout.trim() === 'codex-cli ' + cliVersion) return { file, version: cliVersion, bundled: true };
+      } catch {}
+    }
+  }
+  const managed = path.join(runtime, 'codex-' + cliVersion);
+  // A previously downloaded runtime should not shadow a later user installation.
+  const downloaded = configured && path.resolve(configured).startsWith(managed);
+  const candidates = [!downloaded && configured, process.env.CODEX_CLI_PATH, process.env.CODEX_APP_RUNTIME_CLI_PATH];
+  if (windows && process.env.LOCALAPPDATA) {
+    const bin = path.join(process.env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin');
+    const installs = (await fs.readdir(bin, { withFileTypes: true }).catch(() => []))
+      .filter(entry => entry.isDirectory()).map(entry => path.join(bin, entry.name, executableName));
+    const versions = await Promise.all(installs.map(async file => ({ file, time: (await fs.stat(file).catch(() => null))?.mtimeMs || 0 })));
+    candidates.push(path.join(bin, executableName), ...versions.sort((a, b) => b.time - a.time).map(v => v.file));
+  }
+  candidates.push(executableName);
   if (process.platform === 'darwin') {
-    candidates.push('/opt/homebrew/bin/codex', '/usr/local/bin/codex');
+    candidates.push('/opt/homebrew/bin/codex', '/usr/local/bin/codex', '/Applications/Codex.app/Contents/Resources/codex',
+      path.join(require('node:os').homedir(), 'Applications', 'Codex.app', 'Contents', 'Resources', 'codex'));
   }
-  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
-    const desktopBin = path.join(process.env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin');
-    const direct = (await fs.readdir(desktopBin, { withFileTypes: true }).catch(() => []))
-      .filter(entry => entry.isDirectory()).map(entry => path.join(desktopBin, entry.name, executableName));
-    candidates.push(...direct);
-  }
-  if ((process.platform === 'win32' || process.platform === 'darwin') && process.resourcesPath) {
-    const packaged = path.join(process.resourcesPath, 'workbench', 'codex-cli', 'bin', executableName);
-    if (process.platform === 'darwin') candidates.splice(3, 0, packaged);
-    else candidates.push(packaged);
+  if (windows) {
+    // npm's codex.cmd wrapper is not an executable for execFile/spawn. Locate
+    // the native binary in the standard global npm install instead.
+    const triple = (process.arch === 'arm64' ? 'aarch64' : 'x86_64') + '-pc-windows-msvc';
+    const npmRoots = [...(process.env.PATH || '').split(path.delimiter).filter(dir => /[\\/]npm$/i.test(dir)),
+      process.env.APPDATA && path.join(process.env.APPDATA, 'npm')];
+    for (const root of new Set(npmRoots.filter(Boolean))) {
+      const pkg = path.join(root, 'node_modules', '@openai', 'codex');
+      for (const base of [path.join(pkg, 'node_modules', '@openai', 'codex-win32-' + process.arch), pkg]) {
+        candidates.push(path.join(base, 'vendor', triple, 'bin', executableName),
+          path.join(base, 'vendor', triple, 'codex', executableName));
+      }
+    }
+    candidates.push(downloaded && configured, await findExecutable(managed));
   }
   for (const file of new Set(candidates.filter(Boolean))) {
     try {
@@ -296,4 +325,4 @@ class Codex extends EventEmitter {
   }
 }
 
-module.exports = { Codex, installCli, locateCli, fixAstra, isAstra63 };
+module.exports = { Codex, installCli, locateCli, fixAstra, isAstra63, cliVersion, windowsPackages, developmentBundle };

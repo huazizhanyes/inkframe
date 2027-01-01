@@ -14,7 +14,7 @@ const resources = path.join(root, 'resources');
 const reference = path.join(resources, 'demo', 'orange-reference.png');
 const artwork = '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">'
   + '<defs><mask id="cut"><rect x="50" width="50" height="100" fill="white"/></mask><circle id="dot" r="3" cx="4" cy="4" fill="blue"/></defs>'
-  + '<g id="base"><path d="M5 5H95V85H5Z" fill="orange"/></g>'
+  + '<g id="base"><path d="M5 5H95V85H5Z" fill="orange"/><rect x="10" y="-25" width="25" height="30" fill="red"/></g>'
   + '<g id="top" transform="translate(5 0)"><g><path d="M10 10H85V80H10Z" fill="green" mask="url(#cut)"/></g></g>'
   + '<g id="dots"><use href="#dot"/><use href="#dot" x="80" transform="scale(1 .9)"/></g>'
   + '</svg>';
@@ -29,6 +29,7 @@ async function checkImageAgent(electron) {
     { source: 'new', prompt: '头发换成蓝色' },
     { source: 'default', prompt: '换成红色' },
     { source: 'new', prompt: '一张全新的猫咪插画' },
+    { source: 'new', prompt: '陶瓷茶壶，釉面有细碎的开片。' },
   ];
   let editCount = 0;
   const relay = http.createServer(async (req, res) => {
@@ -65,7 +66,7 @@ async function checkImageAgent(electron) {
   });
   await new Promise(resolve => relay.listen(0, '127.0.0.1', resolve));
   try {
-    const [first, second, cited, fresh, chat] = await electron.evaluate(async ({ app, safeStorage }, params) => {
+    const [first, second, cited, fresh, chat, templated] = await electron.evaluate(async ({ app, safeStorage }, params) => {
       const requireLocal = process.getBuiltinModule('node:module').createRequire(params.module);
       const { registerImageStudio } = requireLocal(params.module);
       const { join } = process.getBuiltinModule('node:path');
@@ -81,7 +82,12 @@ async function checkImageAgent(electron) {
       if (studio.isBusy()) throw new Error('Stale image generation lock');
       const second = await send('头发换成蓝色');
       const cited = await generate({ agent: true, chatId: 'same-chat', prompt: '换成红色', source: { id: first.id } });
-      return [first, second, cited, await send('画一张全新的猫咪插画'), await send('有什么构图建议？先别画')];
+      const { fiveViewSetting } = requireLocal('./studio-templates.cjs');
+      const fresh = await send('画一张全新的猫咪插画');
+      const templated = await generate({ agent: true, chatId: 'same-chat', template: {
+        extra: '画一把青瓷茶壶', style: '国风动画', setting: fiveViewSetting,
+      } });
+      return [first, second, cited, fresh, await send('有什么构图建议？先别画'), templated];
     }, { baseUrl: 'http://127.0.0.1:' + relay.address().port, module: path.join(root, 'desktop', 'image-studio.cjs'), reference: upload.toString('base64') });
     assert.deepEqual([first, second, cited, fresh, chat].map(turn => [turn.status, turn.error]), Array(5).fill(['done', undefined]));
     assert.deepEqual(first.editSource, { id: first.id, input: true });
@@ -89,6 +95,9 @@ async function checkImageAgent(electron) {
     assert.deepEqual(cited.editSource, { id: first.id, input: false });
     assert.equal(fresh.editSource, undefined);
     assert.equal(chat.text, '可以。');
+    assert.equal(templated.status, 'done');
+    assert.match(templated.renderPrompt, /国风动画[\s\S]*五视角设定图[\s\S]*釉面/);
+    assert.equal(templated.template.extra, '画一把青瓷茶壶');
     assert.equal(chat.ext, undefined);
     const edits = requests.filter(request => request.url === '/v1/images/edits');
     assert.deepEqual(edits.map(edit => edit.original), [upload, firstImage, firstImage]);
@@ -96,7 +105,9 @@ async function checkImageAgent(electron) {
     assert.match(edits[1].prompt, /保留未要求修改的主体.+\r?\n头发换成蓝色/u);
     assert(!requests.some(request => request.url === '/v1/images/generations'));
     const renders = requests.filter(request => request.tool?.type === 'image_generation');
-    assert.deepEqual(renders.map(request => request.tool.action), ['edit', 'generate']);
+    assert.deepEqual(renders.map(request => request.tool.action), ['edit', 'generate', 'generate']);
+    assert.equal(renders[2].payload.input[0].content[0].text, templated.renderPrompt);
+    assert.equal(renders[2].tool.size, '2048x1152');
     assert.equal(renders[0].payload.input[0].content[1].image_url, 'data:image/png;base64,' + firstImage.toString('base64'));
     assert.equal(renders[1].payload.input[0].content.length, 1);
   } finally {
@@ -145,11 +156,18 @@ async function main() {
     const empty = await store.create('character', '只有参考图');
     electron = await _electron.launch({ args: [root, '--user-data-dir=' + profile] });
     const page = await electron.firstWindow();
+    page.setDefaultTimeout(10000);
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     const button = name => page.getByRole('button', { name, exact: true });
-    const card = name => button('查看作品 ' + name);
-    const trash = page.getByRole('dialog', { name: '回收站' });
+    const card = name => page.locator('.asset-open').filter({ has: page.getByText(name, { exact: true }) });
+    const trash = page.getByRole('region', { name: '回收站' });
+    const openTrash = async () => {
+      await button('素材库').click();
+      await button('回收站').click();
+      await trash.waitFor();
+      assert.equal(await page.getByRole('dialog', { name: '回收站' }).count(), 0);
+    };
     await electron.evaluate(({ app, shell }) => {
       app.__testExternalUrls = [];
       shell.openExternal = async url => { app.__testExternalUrls.push(url); };
@@ -186,8 +204,8 @@ async function main() {
     await button('关闭').click();
     for (let index = 0; index < 5; index++) {
       await button('生图').click();
-      await page.locator('.titlebar .brand b').filter({ hasText: '闪帧图坊' }).waitFor();
-      assert.equal(await page.locator('.titlebar .brand b').innerText(), '闪帧图坊');
+      await page.locator('.image-studio').waitFor({ state: 'visible' });
+      assert.equal(await page.locator('.titlebar .brand b').innerText(), '闪帧Ai画师');
       assert.equal(await page.locator('.drawing-model-slot').count(), 1);
       assert.equal(await page.locator('.drawing-model-slot').evaluate(slot => slot.hidden), true);
       assert.ok(await page.locator('.model-menu').count() <= 1);
@@ -228,6 +246,7 @@ async function main() {
       if (theme === 'light') {
         await button('外观与主题').click();
         assert.equal(await page.getByRole('radiogroup', { name: '主题配色' }).getByRole('radio').count(), 6);
+        assert.equal(await page.getByRole('radiogroup', { name: '画笔款式' }).getByRole('radio').count(), 4);
         await page.getByRole('radio', { name: '莓红' }).click();
         assert.equal(await page.locator('html').getAttribute('data-palette'), 'berry');
         await page.getByRole('radio', { name: '海盐' }).click();
@@ -290,16 +309,18 @@ async function main() {
     await page.getByRole('textbox', { name: '项目名称' }).press('Escape');
     await activeProject.waitFor();
     await electron.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1440, 900));
-    assert.equal(await button('全部作品 ' + total).getAttribute('aria-expanded'), 'false');
-    assert.equal(await page.locator('.finished-card').count(), 0);
-    await button('全部作品 ' + total).click();
+    await page.getByRole('region', { name: '绘制进度' }).getByText('准备就绪').waitFor();
+    assert.equal(await button('回收站').count(), 0);
+    assert.equal(await page.locator('.finished-versions').count(), 0);
+    await button('素材库').click();
+    await card('场景 22').scrollIntoViewIfNeeded();
     await card('场景 22').locator('img').evaluate(img => img.decode());
-    assert.equal(await card(featured.name).count(), 0);
-    assert.ok(await page.locator('.finished-card').count() < total);
-    await page.locator('.finished-strip').evaluate(strip => { strip.scrollLeft = strip.scrollWidth; });
+    assert.equal(await page.locator('.asset-open').count(), total + 1);
+    await card('场景 0').scrollIntoViewIfNeeded();
     await card('场景 0').locator('img').evaluate(img => img.decode());
+    await card(featured.name).scrollIntoViewIfNeeded();
     await card(featured.name).locator('img').evaluate(img => img.decode());
-    assert.match(await card(featured.name).innerText(), /2 个版本/);
+    assert.match(await card(featured.name).innerText(), /V2/);
     await card(featured.name).click();
     await page.locator('.version-tag').filter({ hasText: /^v2$/ }).waitFor();
     for (const version of featured.versions) {
@@ -316,7 +337,13 @@ async function main() {
       assert.deepEqual(await fs.readFile(target), await fs.readFile(store.versionPath(featured, version)));
     }
 
-    await button('拾取图层').click();
+    const tool = button('拖拽查看分层');
+    const savedVersion = store.versionPath(featured, featured.versions[0]);
+    const beforeDrag = await fs.readFile(savedVersion);
+    // Keep the Windows desktop cursor from interrupting Playwright's held pointer.
+    if (process.platform === 'win32') await electron.evaluate(({ BrowserWindow }) =>
+      BrowserWindow.getAllWindows()[0].setIgnoreMouseEvents(true));
+    await tool.click();
     const picker = page.locator('.layer-picker');
     await picker.evaluate(el => { if (!el.shadowRoot.querySelector('svg')) throw new Error('Missing SVG'); });
     async function point(x, y) {
@@ -328,26 +355,119 @@ async function main() {
       await page.mouse.click(target.x, target.y);
     }
     const masked = await point(.75, .4);
+    const outside = await point(.75, -.12);
+    const margin = await point(.2, -.12);
+    const originalSvg = await picker.evaluate(el => el.shadowRoot.querySelector('svg').outerHTML);
+    async function pixel(x, y) {
+      const data = await page.screenshot({ clip: { x: Math.round(x), y: Math.round(y), width: 1, height: 1 }, scale: 'css' });
+      return electron.evaluate(({ nativeImage }, png) => {
+        const [b, g, r] = nativeImage.createFromBuffer(Buffer.from(png, 'base64')).toBitmap();
+        return [r, g, b];
+      }, data.toString('base64'));
+    }
+    // A pointer event can finish before the compositor presents the new SVG.
+    async function expectPixel({ x, y }, expected, message) {
+      let actual;
+      for (let i = 0; i < 10; i++) {
+        actual = await pixel(x, y);
+        if (actual.every((value, channel) => value === expected[channel])) return;
+      }
+      assert.deepEqual(actual, expected, message);
+    }
+    await expectPixel(masked, [0, 128, 0]);
+    const background = await pixel(outside.x, outside.y);
+    const emptyMargin = await pixel(margin.x, margin.y);
     await page.mouse.move(masked.x, masked.y);
     await page.locator('.layer-pick-outline').waitFor();
+    const moved = await point(.35, .4);
+    await page.mouse.down();
+    await page.mouse.move(moved.x, moved.y, { steps: 4 });
+    const moving = page.locator('.layer-picker[data-dragging]');
+    await moving.waitFor();
+    assert.equal(await picker.evaluate(el => el.shadowRoot.querySelector('#top').parentNode.hasAttribute('transform')), true);
+    await expectPixel(masked, [255, 165, 0]);
+    await expectPixel(moved, [0, 128, 0]);
+    await page.mouse.move(outside.x, outside.y, { steps: 4 });
+    await expectPixel(outside, [0, 128, 0], 'Dragged layer should extend above the artwork');
+    assert.deepEqual(await pixel(margin.x, margin.y), emptyMargin, 'Stationary artwork must stay clipped');
+    await page.mouse.up();
+    await moving.waitFor({ state: 'detached' });
+    await expectPixel(outside, background);
+    await expectPixel(masked, [0, 128, 0]);
+    assert.equal(await picker.evaluate(el => el.shadowRoot.querySelector('svg').outerHTML), originalSvg);
+    assert.equal(await tool.textContent(), '');
+    assert.equal(await tool.locator('svg').count(), 1);
+    await page.keyboard.down('Alt');
+    await page.mouse.move(masked.x, masked.y);
+    await page.mouse.down();
+    const right = await point(1.12, .4);
+    await page.mouse.move(right.x, right.y, { steps: 3 });
+    await moving.waitFor();
+    await expectPixel(right, [0, 128, 0]);
+    await page.mouse.up();
+    await page.keyboard.up('Alt');
+    assert.equal(await picker.evaluate(el => el.shadowRoot.querySelector('svg').outerHTML), originalSvg);
     await pick(.75, .4);
+    await page.locator('.layer-row.selected[data-layer-key="top"]').waitFor();
+    await page.keyboard.down('Alt');
+    await pick(.75, .4);
+    await page.keyboard.up('Alt');
     await page.locator('.layer-row.selected[data-layer-key="top/0/0"]').waitFor();
+    await pick(.04, .04);
+    await page.locator('.layer-row.selected[data-layer-key="dots"]').waitFor();
     await button('对照').click();
     await button('放大').click();
-    await button('拾取图层').click();
     await pick(.3, .4);
-    await page.locator('.layer-row.selected[data-layer-key="base/0"]').waitFor();
-    await button('拾取图层').click();
+    await page.locator('.layer-row.selected[data-layer-key="base"]').waitFor();
+    const referencePane = await page.locator('.canvas-pane').first().boundingBox();
+    const across = { x: referencePane.x + referencePane.width - 20, y: referencePane.y + referencePane.height / 2 };
+    const referencePixel = await pixel(across.x, across.y);
+    const zoomed = await point(.75, .4);
+    await page.mouse.move(zoomed.x, zoomed.y);
+    await page.mouse.down();
+    await page.mouse.move(zoomed.x - 35, zoomed.y + 20, { steps: 3 });
+    await moving.waitFor();
+    const delta = await moving.evaluate(el => {
+      const wrapper = el.shadowRoot.querySelector('#top').parentElement;
+      const point = wrapper.getScreenCTM(), original = wrapper.parentElement.getScreenCTM();
+      return [Math.round(point.e - original.e), Math.round(point.f - original.f)];
+    });
+    assert.deepEqual(delta, [-35, 20]);
+    const below = await point(.75, 1.1);
+    await page.mouse.move(below.x, below.y, { steps: 3 });
+    await expectPixel(below, [0, 128, 0]);
+    await page.mouse.move(across.x, across.y, { steps: 3 });
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.deepEqual(await pixel(across.x, across.y), referencePixel, 'Dragging must not cover the reference pane');
     await page.keyboard.press('Escape');
-    assert.equal(await button('拾取图层').getAttribute('aria-pressed'), 'false');
+    await page.mouse.up();
+    assert.equal(await tool.getAttribute('aria-pressed'), 'false');
+    await tool.click();
+    for (const panButton of ['left', 'middle']) {
+      const start = await point(.5, .5);
+      await page.mouse.move(start.x, start.y);
+      if (panButton === 'left') await page.keyboard.down('Space');
+      await page.mouse.down({ button: panButton });
+      await page.mouse.move(start.x + 22, start.y, { steps: 3 });
+      await page.mouse.up({ button: panButton });
+      if (panButton === 'left') await page.keyboard.up('Space');
+      const end = await point(.5, .5);
+      assert.equal(Math.round(end.x - start.x), 22);
+    }
+    await page.keyboard.press('Escape');
+    assert.deepEqual(await fs.readFile(savedVersion), beforeDrag);
+    assert.equal((await store.get(featured.id)).versions.length, 2);
+    if (process.platform === 'win32') await electron.evaluate(({ BrowserWindow }) =>
+      BrowserWindow.getAllWindows()[0].setIgnoreMouseEvents(false));
+    console.log('Verified SVG drag beyond artwork, pane clipping, transparency, layer order, pick-through, Alt, zoom, panning and exact restoration.');
 
     if (sourcePath) {
-      await page.locator('.finished-strip').evaluate(strip => { strip.scrollLeft = 0; });
+      await button('素材库').click();
       await card(animateProject.name).click();
     }
-    const exportDialog = page.getByRole('dialog', { name: '导出 SVG' });
+    const exportDialog = page.getByRole('dialog', { name: '导出作品' });
     const fixedSize = exportDialog.getByRole('switch', { name: '固定画布尺寸' });
-    const save = exportDialog.getByRole('button', { name: '导出', exact: true });
+    const save = exportDialog.locator('button[type=submit]');
     const standardPath = path.join(profile, 'standard.svg');
     await electron.evaluate(({ dialog }, output) => {
       let attempts = 0;
@@ -359,8 +479,9 @@ async function main() {
         return { canceled: false, filePath: output };
       };
     }, standardPath);
-    await button('导出 SVG').click();
-    assert.equal(await exportDialog.getByRole('radio', { name: 'SVG 1.1' }).isChecked(), true);
+    await button('导出作品').click();
+    assert.equal(await exportDialog.getByRole('radio', { name: '分组 FLA' }).isChecked(), true);
+    await exportDialog.getByRole('radio', { name: 'SVG 1.1' }).check();
     assert.equal(await fixedSize.isChecked(), false);
     await save.click();
     await save.waitFor();
@@ -386,11 +507,11 @@ async function main() {
       };
       function assert(value) { if (!value) throw new Error('Incorrect Animate save dialog'); }
     }, target);
-    await button('导出 SVG').click();
-    await exportDialog.getByRole('radio', { name: 'Adobe Animate' }).check();
-    assert.equal(await fixedSize.isChecked(), true);
+    await button('导出作品').click();
+    await exportDialog.getByRole('radio', { name: 'Animate SVG' }).check();
+    assert.equal(await fixedSize.count(), 0);
     await exportDialog.getByText(sourcePath ? '1040 × 2080 px' : '100 × 100 px').waitFor();
-    await exportDialog.getByText(/请在 Animate 中核对导入效果/).waitFor();
+    await exportDialog.getByText(/建议在 Animate 中核对叠色与边界/).waitFor();
     await save.click();
     await page.getByText('Animate 兼容 SVG 已导出', { exact: true }).waitFor();
     const compatible = await fs.readFile(target, 'utf8');
@@ -462,10 +583,11 @@ async function main() {
     assert.equal((await store.get(featured.id)).versions.length, 2);
     await button('项目操作 ' + featured.name).click();
     await button('移除项目 ' + featured.name).click();
-    await button('全部作品 ' + (total - 1)).waitFor();
+    await button('项目操作 ' + featured.name).waitFor({ state: 'detached' });
     assert.deepEqual(await electron.evaluate(() => globalThis.trashDialogs), []);
-    await button('回收站').click();
+    await openTrash();
     await trash.getByText(featured.name).waitFor();
+    await trash.locator('.asset-cover img').evaluate(img => img.decode());
     await trash.getByText(/2 个版本 · 删除于/).waitFor();
     const trashEntries = await store.listTrash();
     assert.equal(trashEntries[0].id, featured.id);
@@ -475,9 +597,9 @@ async function main() {
     await fs.rmdir(store.directory(featured.id));
     await button('还原 ' + featured.name).click();
     await trash.getByText('回收站为空').waitFor();
-    await trash.getByRole('button', { name: '关闭' }).click();
-    await page.locator('.finished-strip').evaluate(strip => { strip.scrollLeft = strip.scrollWidth; });
+    await page.locator('.asset-library aside button').filter({ hasText: '全部素材' }).click();
     await card(featured.name).waitFor();
+    await button('绘制').click();
     assert.equal((await store.get(featured.id)).versions.length, 2);
     assert.equal((await store.get(featured.id)).created, featured.created);
 
@@ -522,11 +644,49 @@ async function main() {
 
     await button('项目操作 ' + empty.name).click();
     await button('移除项目 ' + empty.name).click();
-    await button('回收站').click();
+    await button('项目操作 ' + empty.name).waitFor({ state: 'detached' });
+    await openTrash();
+    await trash.locator('.asset-cover img').evaluate(img => img.decode());
     await button('永久删除 ' + empty.name).click();
     await trash.getByText('回收站为空').waitFor();
     assert.deepEqual(await electron.evaluate(() => globalThis.trashDialogs), ['替换项目参考图？', '替换项目参考图？', '永久删除项目']);
     assert.equal((await store.listTrash()).length, 0);
+    assert.equal(await button('清空回收站').count(), 0);
+    await button('绘制').click();
+    for (const name of ['待清空甲', '待清空乙']) {
+      const item = await store.create('prop', name);
+      await store.moveToTrash(item.id);
+    }
+    await electron.evaluate(({ dialog }) => {
+      const fs = process.getBuiltinModule('node:fs/promises');
+      const remove = fs.rm;
+      let attempts = 0;
+      dialog.showMessageBox = async (_, options) => {
+        if (options.title !== '清空回收站' || options.defaultId !== 1 || options.cancelId !== 1 ||
+          !options.message.includes((attempts < 2 ? 2 : 1) + ' 个项目')) throw new Error('Incorrect confirmation');
+        if (++attempts === 2) fs.rm = async (file, ...args) => {
+          if (file.includes('.inkframe-trash')) {
+            fs.rm = remove;
+            throw Object.assign(new Error('File lock'), { code: 'EPERM' });
+          }
+          return remove(file, ...args);
+        };
+        return { response: attempts === 1 ? 1 : 0 };
+      };
+    });
+    await openTrash();
+    const clear = button('清空回收站');
+    await clear.click();
+    await trash.locator('.trash-clear:enabled').waitFor();
+    assert.equal((await store.listTrash()).length, 2);
+    await clear.click();
+    await trash.getByRole('alert').getByText(/永久删除未完成/).waitFor();
+    assert.equal((await store.listTrash()).length, 1);
+    await clear.click();
+    await trash.getByText('回收站为空').waitFor();
+    assert.equal((await store.listTrash()).length, 0);
+    assert.equal((await store.get(featured.id)).versions.length, 2);
+    console.log('Verified bulk trash cancellation, one locked entry, retry and empty state.');
     assert.deepEqual(errors, []);
     const secret = await electron.evaluate(async ({ safeStorage }) => (await safeStorage.encryptStringAsync('wallet-test')).toString('base64'));
     await electron.close();
@@ -536,11 +696,9 @@ async function main() {
       providers: { custom: { kind: 'custom', baseUrl, model: 'test', secret } } }));
     electron = await _electron.launch({ args: [root, '--user-data-dir=' + profile] });
     const reopened = await electron.firstWindow();
-    const gallery = reopened.getByRole('button', { name: '全部作品 ' + total, exact: true });
-    await gallery.waitFor();
+    await reopened.getByRole('region', { name: '绘制进度' }).waitFor();
     assert.equal(await reopened.locator('html').getAttribute('data-palette'), 'ocean');
-    assert.equal(await gallery.getAttribute('aria-expanded'), 'false');
-    assert.equal(await reopened.locator('.finished-card').count(), 0);
+    assert.equal(await reopened.locator('.finished-versions').count(), 0);
     await electron.evaluate(({ app, shell }) => {
       app.__testExternalUrls = [];
       shell.openExternal = async url => { app.__testExternalUrls.push(url); };
@@ -574,7 +732,14 @@ async function main() {
     assert.equal((await generating).status, 'stopped');
     await assert.rejects(install, /更新包尚未下载完成/);
     console.log('Verified update install is blocked during generation and unlocked after stopping.');
-    console.log('Verified default collapsed gallery after restart, project covers, lazy loading, SVG picking, trash and file-lock recovery, and image paste.');
+    console.log('Verified progress after restart, library covers, SVG picking, inline trash, file-lock recovery and image paste.');
+  } catch (error) {
+    const page = electron?.windows()[0];
+    if (page && process.env.INKFRAME_TEST_SCREENSHOT) {
+      await page.screenshot({ path: process.env.INKFRAME_TEST_SCREENSHOT }).catch(() => {});
+      console.log(await page.locator('.trash-shelf').allTextContents());
+    }
+    throw error;
   } finally {
     if (relay.listening) { relay.close(); relay.closeAllConnections(); }
     await electron?.evaluate(async ({ clipboard }) => {

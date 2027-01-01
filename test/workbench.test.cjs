@@ -44,6 +44,57 @@ test('SVG export preserves the layer coordinate system and validates format conv
   assert.throws(() => animateSvg(invalid('<path d="M0 0 L1e999 0"/>'), null, true), /图层「sample」/);
 });
 
+function texturedArt(width = '12', transform = '') {
+  return readSvg('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60"><defs>'
+    + '<pattern id="a" patternUnits="userSpaceOnUse" patternTransform="rotate(-12)" width="12" height="6"><path d="M0 2h1v2z"/></pattern>'
+    + '<pattern id="b" patternUnits="userSpaceOnUse" width="5" height="5"><circle r="1"/></pattern>'
+    + '<pattern id="both" patternUnits="userSpaceOnUse" width="12" height="6" ' + transform + '>'
+    + '<rect width="' + width + '" height="6" fill="url(#a)"/><rect width="12" height="6" fill="url(#b)" opacity=".4"/></pattern>'
+    + '<rect id="paver" width="42" height="35"/></defs>'
+    + '<g id="bridge"><use href="#paver" fill="url(#both)"/><path id="rock" opacity=".6" fill="url(#both)" '
+    + 'stroke="#eee" fill-opacity=".7" transform="translate(1 2)" d="M2 2h8v5z"/></g>'
+    + '<g id="sky"><path d="M1 2h4v6Z" fill="url(#a)"/></g></svg>');
+}
+
+test('Animate splits full nested texture tiles into editable fills without repeating strokes or group opacity', () => {
+  const info = texturedArt();
+  const standard = svgExport(info, null, true);
+  for (const layer of [null, 'bridge']) {
+    const output = animateSvg(info, layer, true);
+    const { root, layers } = readSvg(output);
+    assert.deepEqual(layers.map(l => l.id), layer ? ['bridge'] : ['bridge', 'sky']);
+    const group = root.ownerDocument.getElementById('rock');
+    assert.equal(group.getAttribute('opacity'), '.6');
+    assert.equal(group.getAttribute('transform'), 'translate(1 2)');
+    assert.equal(group.getAttribute('stroke'), '#eee');
+    const paths = Array.from(group.getElementsByTagName('path'));
+    assert.deepEqual(paths.map(p => p.getAttribute('fill')), ['url(#a)', 'url(#b)', 'none']);
+    assert.equal(new Set(paths.map(p => p.getAttribute('d'))).size, 1);
+    assert.equal(paths[0].parentNode.getAttribute('opacity'), '.7');
+    assert.equal(paths[1].getAttribute('opacity'), '.4');
+    assert.deepEqual(paths.map(p => p.getAttribute('stroke')), ['none', 'none', null]);
+    assert.equal(root.ownerDocument.getElementById('bridge').getElementsByTagName('path').length, 5);
+    assert.match(output, /patternTransform="rotate\(-12\)"/);
+    assert.doesNotMatch(output, /<use |<image /);
+  }
+  assert.equal(svgExport(info, null, true), standard);
+  assert.match(standard, /<pattern id="both"/);
+});
+
+test('Animate leaves partial and transformed tiles alone and removes only unused composites', () => {
+  for (const info of [texturedArt('8'), texturedArt('12', 'patternTransform="rotate(30)"')]) {
+    const output = animateSvg(info, null, false);
+    assert.match(output, /fill="url\(#both\)"/);
+    assert.match(output, /<pattern id="both"/);
+  }
+  const info = texturedArt();
+  info.root.ownerDocument.getElementById('bridge').firstChild.removeAttribute('fill');
+  info.root.ownerDocument.getElementById('paver').setAttribute('fill', 'url(#both)');
+  assert.doesNotMatch(animateSvg(info, null, false), /#both|id="both"/);
+  info.root.ownerDocument.getElementById('sky').firstChild.setAttribute('stroke', 'url(#both)');
+  assert.match(animateSvg(info, null, false), /<pattern id="both"/);
+});
+
 test('SVG exports keep valid path geometry before an incomplete trailing close', () => {
   const info = readSvg('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">'
     + '<g id="sample"><path d="M0 0Q1 1 2 2 3 3Z"/></g></svg>');
@@ -54,6 +105,35 @@ test('SVG exports keep valid path geometry before an incomplete trailing close',
   const standard = readSvg(svgExport(info, null, false));
   assert.equal(standard.root.getElementsByTagName('path')[0].getAttribute('d'), 'M0 0Q1 1 2 2');
   assert.equal(info.root.getElementsByTagName('path')[0].getAttribute('d'), 'M0 0Q1 1 2 2 3 3Z');
+});
+
+test('Animate export recovers broken separators and incomplete segments without losing the leg outline', () => {
+  const art = d => readSvg('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80">'
+    + '<g id="leg" aria-label="右小腿" transform="translate(2 3)"><path fill="#864" d="' + d + '"/></g>'
+    + '<g id="other"><path d="M0 0h6v4Z"/></g></svg>');
+  const prefix = 'M12 10 C16 13 27 26 23 38 L21 58 Q17 63 12 60';
+  const suffix = 'L9 31Z m2 3h4v5z';
+  const clean = art(prefix + suffix);
+  for (const d of [prefix + '   ,' + suffix, prefix + '  Q3' + suffix, prefix + ' Q3l-3 -29Z m2 3h4v5z',
+    prefix + ' L9，，31,Z m2 3h4v5z,', prefix + 'L9 31Z m2 3h4v5z C1 2']) {
+    const info = art(d);
+    for (const layer of [null, 'leg']) {
+      for (const fixed of [false, true]) {
+        assert.equal(animateSvg(info, layer, fixed), animateSvg(clean, layer, fixed));
+      }
+    }
+    assert.equal(info.root.getElementsByTagName('path')[0].getAttribute('d'), d);
+  }
+});
+
+test('Animate path recovery rejects unusable geometry and does not loosen standard SVG validation', () => {
+  const art = d => readSvg('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80">'
+    + '<g id="leg" aria-label="右小腿"><path d="' + d + '"/></g></svg>');
+  for (const d of ['M3 L10 20', 'M0 0 Q1 2Z', 'M0 0 L2 3 Qoops', 'M0 0 L2 3 M5 L10 20',
+    'M0 0 L2 3 A6 4 0 7 1 2 3', 'M0 0 L2 3,,1e999 5']) {
+    assert.throws(() => animateSvg(art(d), null, false), /图层「右小腿」/);
+  }
+  assert.throws(() => svgExport(art('M0 0L2 3,L4 5Z'), null, false), /无效路径/);
 });
 
 test('project deletion works while a drawing process uses its external workspace', async t => {

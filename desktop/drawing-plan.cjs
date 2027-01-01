@@ -1,7 +1,7 @@
 const { setTimeout: wait } = require('node:timers/promises');
 const { createHash } = require('node:crypto');
-const { readResult } = require('./image-agent.cjs');
-const { apiBase } = require('./model-catalog.cjs');
+const { requestDirectResponse } = require('./drawing-relay.cjs');
+const { drawingFailure } = require('./drawing-retry.cjs');
 const types = ['character', 'head', 'expression', 'prop', 'scene', 'faithful'];
 const angles = ['front', 'threeQuarter', 'profile', 'rearQuarter', 'back', 'other'];
 const scopes = ['head', 'part', 'bust', 'half', 'full', 'other'];
@@ -12,6 +12,7 @@ const properties = {
   quality: { type: 'string', enum: qualities },
   imageVisible: { type: 'boolean' },
   movableProp: { type: 'boolean' },
+  lowerBodyGarment: { type: 'string', enum: ['skirt', 'dress', 'pants', 'shorts', 'other', 'unknown'] },
   leftArm: armExtent, rightArm: armExtent,
   target: { type: 'string', enum: types }, scope: { type: 'string', enum: scopes }, angle: { type: 'string', enum: angles },
   ambiguous: { type: 'boolean' }, reason: { type: 'string' }, pose: { type: 'string' }, occlusion: { type: 'string' },
@@ -23,10 +24,11 @@ const instructions = `你只做一次绘图前的视觉分类，不调用工具�
 quality 同时判断复核强度：简单表情、结构简单的静物或背景 fast；多层场景、头像、复杂道具、原图精绘或裁切到无可动手臂的人物 standard；有可动手臂的人物 animation。不可因要求快速而省略遮挡部件。
 用目标而非图片标签分类。孤立全身/半身人物默认 character（可动拆件），单独完整头像/脸/手等身体局部 head，只有明确仅要眉眼鼻嘴、动态表情才选 expression；独立物件 prop，环境背景 scene，保留整张复杂构图或指定原样精绘 faithful。纯头图绝不补全身，除非明确要求扩画。多人或人景混合且意图不清设 ambiguous=true。已明确目标时不因有其他对象而歧义。
 仅独立道具存在明确可移开并露出主体的部件（盖、门、抽屉等）时 movableProp 为 true，在 occlusion 中写明移开后显露的结构。固定装饰不算活动件。
+人物按主要下装判断 lowerBodyGarment：裙装填 skirt，连衣裙填 dress，裤装填 pants，短裤填 shorts，其他明确下装填 other；非人物或无法判断填 unknown。长裙或长连衣裙遮住大腿时也必须选对应裙装类型。
 人物按角色自身左右填 leftArm/rightArm：从肩到画幅内最远的节段 hand 含手、forearm 至小臂、upper 至大臂、none 整条在画外或确实不存在。被遮挡不等于画外，侧身完全被挡的远臂也须计入。全身双臂通常都是 hand。非人物填 none。
 scope 按所需画幅：head 头，part 单个身体部件，bust 胸像，half 半身，full 全身，other 非人物。angle 是身体朝向，斜前侧 threeQuarter，正侧 profile，后侧 rearQuarter。headBox 为目标头部含头发在原图的归一化 [x,y,w,h]（0~1，左上原点），无头则 []。pose 与 occlusion 各用一句中文给出姿势及远近侧、遮挡者、被遮部件与画外裁切区别，reason 用简短中文说明推荐。`;
 function planKey(file, prompt, model, provider) {
-  return createHash('sha256').update(JSON.stringify(['plan-v2', file, prompt.trim(), model, provider])).digest('hex');
+  return createHash('sha256').update(JSON.stringify(['plan-v3', file, prompt.trim(), model, provider])).digest('hex');
 }
 function reviewQuality(target, plan) {
   if (target === 'character') return plan?.leftArm === 'none' && plan.rightArm === 'none' ? 'standard' : 'animation';
@@ -39,6 +41,7 @@ function parsePlan(text) {
   try { data = JSON.parse(text); } catch { throw new Error('识别结果格式无效'); }
   if (data?.imageVisible === false) throw new Error('模型没有收到可见的参考图');
   if (!types.includes(data?.target) || !angles.includes(data.angle) || !scopes.includes(data.scope)
+    || !properties.lowerBodyGarment.enum.includes(data.lowerBodyGarment)
     || typeof data.ambiguous !== 'boolean' || !['reason', 'pose', 'occlusion'].every(k => typeof data[k] === 'string')) throw new Error('识别结果不完整');
   const b = data.headBox;
   const headBox = Array.isArray(b) && b.length === 4 && b.every(Number.isFinite) && b[0] >= 0 && b[1] >= 0
@@ -48,45 +51,37 @@ function parsePlan(text) {
   const scope = object ? 'other' : data.scope;
   const target = object ? 'prop' : data.target === 'character' && ['head','part'].includes(scope) ? 'head' : data.target;
   const arm = value => target !== 'character' ? 'none' : scope === 'full' ? 'hand' : armExtent.enum.includes(value) ? value : 'hand';
-  const plan = { target, leftArm: arm(data.leftArm), rightArm: arm(data.rightArm), scope, angle, ambiguous, headBox: object ? [] : headBox,
+  const plan = { target, leftArm: arm(data.leftArm), rightArm: arm(data.rightArm), lowerBodyGarment: target === 'character' ? data.lowerBodyGarment : 'unknown', scope, angle, ambiguous, headBox: object ? [] : headBox,
     ...(target === 'prop' && { movableProp: data.movableProp === true }),
     reason: data.reason.slice(0,100), pose: data.pose.slice(0,160), occlusion: data.occlusion.slice(0,260) };
   return { ...plan, quality: reviewQuality(target, { ...plan, quality: data.quality }) };
 }
 async function relayPlan({ baseUrl, key }, { model, prompt, preview, signal, effort }) {
-  const response = await fetch(apiBase('responses', baseUrl) + '/responses', {
-    method: 'POST', redirect: 'error', signal,
-    headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model, instructions, store: false, stream: true,
-      ...(effort && { reasoning: { effort } }),
-      input: [{ role: 'user', content: [{ type: 'input_text', text: '绘制意图：' + (prompt.trim() || '按图判断') },
-        { type: 'input_image', image_url: preview }] }],
-      text: { format: { type: 'json_schema', name: 'drawing_plan', strict: true, schema: outputSchema } } }),
+  const { text } = await requestDirectResponse({ baseUrl, key, signal }, {
+    model, instructions, ...(effort && { reasoning: { effort } }),
+    input: [{ role: 'user', content: [{ type: 'input_text', text: '绘制意图：' + (prompt.trim() || '按图判断') },
+      { type: 'input_image', image_url: preview }] }],
+    text: { format: { type: 'json_schema', name: 'drawing_plan', strict: true, schema: outputSchema } },
   });
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw new Error('图片识别接口 HTTP ' + response.status);
-  }
-  const { text } = await readResult(response, false, () => {});
   return parsePlan(text);
 }
 
-// A relay can classify without starting an agent. Keep the CLI as fallback for
-// providers that accept only Codex traffic. Never retry an actual drawing here.
+// Keep classification on the selected provider, including retries.
 async function classifyReference(connect, cwd, options) {
   const delays = [0, 400, 1000];
   for (const [index, delay] of delays.entries()) {
     options.signal?.throwIfAborted();
     if (delay) await wait(delay, undefined, { signal: options.signal });
     try {
-      const server = await connect();
-      const direct = !index && options.relay && options.preview;
+      const direct = !!options.relay;
+      const server = direct ? null : await connect();
       const timeout = AbortSignal.timeout(direct ? 30000 : index === 2 ? 90000 : 45000);
       const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
       if (direct) return await relayPlan(options.relay, { ...options, signal });
       return await analyzeReference(server, cwd, { ...options, signal, preview: index === 2 ? null : options.preview });
     } catch (error) {
       options.signal?.throwIfAborted();
+      if (options.relay && ['credentials', 'quota'].includes(drawingFailure(error.message))) throw error;
       if (index === delays.length - 1) {
         if (error.name === 'TimeoutError') throw new Error('图片识别超时');
         throw error;

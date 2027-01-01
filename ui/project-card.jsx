@@ -51,7 +51,8 @@ export function ProjectCard({ item, category, fallback, selected, phase, proposa
     return () => { active = false; observer.disconnect(); };
   }, [item.id, source, cover?.id]);
   const status = phase === 'queued' ? '排队中' : phase === 'planning' ? '识别中' : phase ? '绘制中'
-    : proposal ? (proposal.error ? '识别失败' : '待确认') : item.drawingRetry ? '已暂停' : cover ? 'V' + cover.number : item.reference ? '已导入参考图' : '待导入';
+    : proposal ? (proposal.error ? '识别失败' : '待确认') : item.drawingRetry ? '已暂停' : cover?.review?.status === 'needs_work' ? '待精修'
+    : cover?.adopted ? '已采用 · 未复核' : cover ? 'V' + cover.number : item.reference ? '已导入参考图' : '待导入';
   const src = thumbnail?.source === source && thumbnail?.src;
   return <div ref={row} className={'project-row' + (selected ? ' active' : '')} onBlur={event => {
     if (actionsOpen && !event.currentTarget.contains(event.relatedTarget) && !menu.current?.contains(event.relatedTarget)) toggleActions(false);

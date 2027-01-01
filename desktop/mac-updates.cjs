@@ -24,7 +24,8 @@ async function checkMacUpdate(base, current, arch, request = fetch) {
   const matches = info.files.filter(file => dmgArchitecture(file.url, version) === arch);
   if (!matches.length) return { state: 'unreleased' };
   if (matches.length !== 1) throw new Error('Mac 更新清单包含重复的架构。');
-  return { state: 'mac-dmg', version, arch, downloadUrl: new URL(encodeURIComponent(matches[0].url), base).href };
+  const notes = typeof info.releaseNotes === 'string' ? info.releaseNotes.trim().slice(0, 1200) : '';
+  return { state: 'mac-dmg', version, arch, ...(notes && { notes }), downloadUrl: new URL(encodeURIComponent(matches[0].url), base).href };
 }
 
 module.exports = { checkMacUpdate, dmgArchitecture };

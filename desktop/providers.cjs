@@ -28,13 +28,15 @@ function providerId(profile) {
 }
 
 async function providerServer(cli, runtime, profile, key) {
+  // Retain the original relay home so existing projects can resume their Codex threads.
+  // Never write provider credentials or settings to the user's own Codex home.
   const home = path.join(runtime, 'relay-home');
   await fs.mkdir(home, { recursive: true });
   const values = {
     model_provider: 'inkframe_relay',
     model: profile.model,
     'model_providers.inkframe_relay.name': 'Inkframe Relay',
-    'model_providers.inkframe_relay.base_url': profile.baseUrl,
+    'model_providers.inkframe_relay.base_url': providerUrl(profile.baseUrl),
     'model_providers.inkframe_relay.env_key': keyEnv,
     'model_providers.inkframe_relay.wire_api': 'responses',
     'model_providers.inkframe_relay.requires_openai_auth': false,
@@ -44,6 +46,9 @@ async function providerServer(cli, runtime, profile, key) {
   };
   const args = Object.entries(values).flatMap(([name, value]) => ['-c', name + '=' + JSON.stringify(value)]);
   const env = { ...process.env, CODEX_HOME: home, [keyEnv]: key };
+  for (const name of Object.keys(env)) {
+    if (/^(?:OPENAI_API_KEY|OPENAI_BASE_URL|CODEX_API_KEY)$/i.test(name)) delete env[name];
+  }
   return new Codex(cli.file, runtime, args, env);
 }
 

@@ -12,7 +12,7 @@ const { readSvg, checkLayerEdit } = require('../desktop/svg.cjs');
 const { checklist, recordFrames, reviewChecks, extraViews } = require('../desktop/drawing-checks.cjs');
 const resources = path.join(__dirname, '..', 'resources');
 const plan = { target: 'character', scope: 'half', angle: 'profile', leftArm: 'hand', rightArm: 'hand',
-  ambiguous: false, reason: '单人', pose: '坐姿', occlusion: '左手在背后', headBox: [0.2,0,0.5,0.3] };
+  lowerBodyGarment: 'dress', ambiguous: false, reason: '单人', pose: '坐姿', occlusion: '左手在背后', headBox: [0.2,0,0.5,0.3] };
 const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
   + '<g id="head"><circle cx="45" cy="15" r="14"/></g>'
   + ['left','right'].map(side => ['upper-arm', 'forearm', 'hand'].map((part,i) =>
@@ -50,6 +50,7 @@ test('manual types ignore cached analysis and automatic review protects articula
   const object = parse({scope:'full',objectWithFaceOnly:true});
   assert.equal(object.target,'prop');
   assert.equal(object.leftArm,'none');
+  assert.equal(object.lowerBodyGarment,'unknown');
   assert.equal(object.quality,'fast');
   assert.equal(parse({leftArm:'none',rightArm:'none'}).quality,'standard');
   assert.equal(parse({}).quality,'animation');
@@ -84,8 +85,13 @@ test('only the matching construction sheet is staged, and only for the character
     const stage = await store.stage(project);
     if (angle === 'other') assert.equal(stage.sheet,null);
     else assert.deepEqual(await fs.readFile(stage.sheet),await fs.readFile(path.join(resources,'character-views',angle+'.png')));
+    assert.deepEqual(await Promise.all(stage.skirtSheets.map(file => fs.readFile(file))), await Promise.all(
+      ['skirt-front.png','skirt-profile.png'].map(file => fs.readFile(path.join(resources,'character-views',file)))));
     assert.deepEqual(await fs.readdir(path.dirname(stage.skillPath)),['SKILL.md']);
   }
+  project.drawingPlan = {...plan, lowerBodyGarment:'pants', file:project.reference.file};
+  assert.deepEqual((await store.stage(project)).skirtSheets,[]);
+  assert.equal((await store.stage(project, undefined, {prompt:'角色穿着长裙'})).skirtSheets.length,2);
   for (const type of ['head','faithful','expression','prop','scene']) {
     project.type = type;
     const stage = await store.stage(project);

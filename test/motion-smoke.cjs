@@ -30,7 +30,7 @@ async function check() {
     await page.locator('.layer-row').first().waitFor();
     assert.equal(await page.getByRole('button', { name: /定稿|动态表情/ }).count(), 0);
     assert.deepEqual(await page.evaluate(() => Object.keys(window.workbench).filter(k => k === 'finalize' || k.startsWith('motion-'))), []);
-    assert.ok(await page.getByRole('button', { name: '导出 SVG', exact: true }).isEnabled());
+    assert.ok(await page.getByRole('button', { name: '导出作品', exact: true }).isEnabled());
     assert.equal(await readFile(draft, 'utf8'), legacy);
     assert.deepEqual(await readFile(store.versionPath(demo, version)), original);
     assert.equal((await store.get(demo.id)).finalVersion, version.id);

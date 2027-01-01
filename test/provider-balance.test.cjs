@@ -46,3 +46,22 @@ test('keeps unsupported endpoints and rejected keys as separate UI states', asyn
   const unauthorized = await queryProviderBalance(base + '/v1', 'key', async () => new Response('', { status: 401 }));
   assert.deepEqual(unauthorized, { state: 'unavailable' });
 });
+
+test('only successful, numeric balances can produce a zero balance notice', () => {
+  assert.equal(usageSummary({ data: { remaining: '0.00' } }).amount, 0);
+  assert.equal(usageSummary({ balance: 0.004 }).amount, 0.004);
+  for (const body of [
+    { balance: '' }, { balance: null }, { success: false, balance: 0 },
+    { code: 403, data: { remaining: 0 } }, { data: { error: 'unavailable', balance: 0 } },
+    { isValid: false, data: { remaining: 0 } },
+  ]) assert.equal(usageSummary(body), null);
+});
+
+test('usage errors distinguish a quota refusal, an invalid key and an upstream outage', async () => {
+  const check = (status, code) => queryProviderBalance('https://relay.example/', 'test',
+    async () => Response.json({ error: { code }, balance: 0 }, { status }));
+  assert.deepEqual(await check(403, 'insufficient_balance'), { state: 'quota' });
+  assert.deepEqual(await check(403, 'invalid_api_key'), { state: 'invalid' });
+  assert.deepEqual(await check(403, 'forbidden'), { state: 'unavailable' });
+  assert.deepEqual(await check(503, 'invalid_api_key'), { state: 'error' });
+});

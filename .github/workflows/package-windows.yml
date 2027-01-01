@@ -37,20 +37,6 @@ jobs:
           if ($env:RELEASE_TAG -ne "v$version") { throw 'Unexpected release tag' }
           npm ci
       - run: npm test
-      - name: Stage verified Windows x64 Codex CLI
-        run: |
-          $archive = Join-Path $env:RUNNER_TEMP 'codex-win.tgz'
-          $stage = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'codex-win')
-          Invoke-WebRequest 'https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-win32-x64.tgz' -OutFile $archive
-          $digest = [Convert]::ToBase64String([Convert]::FromHexString((Get-FileHash $archive -Algorithm SHA512).Hash))
-          if ($digest -cne '48pULjlTwpBZ/TfbOnpnmloHaTQAYELbaiKHEX7qmrtLFIcnPigaNN3omyetPdAuvrRXrmNFRlKfvQme19ZmRA==') { throw 'CLI checksum mismatch' }
-          tar -xf $archive -C $stage.FullName
-          if ($LASTEXITCODE) { throw 'Could not extract CLI' }
-          $cli = 'resources/codex-cli'
-          Copy-Item (Join-Path $stage.FullName 'package/vendor/x86_64-pc-windows-msvc') $cli -Recurse
-          Copy-Item (Join-Path $stage.FullName 'package/README.md') $cli
-          Invoke-WebRequest 'https://raw.githubusercontent.com/openai/codex/3d86e43b075adeba2193ec5c22ac92f55afd82e6/LICENSE' -OutFile "$cli/LICENSE"
-          if ((Get-FileHash "$cli/LICENSE").Hash -ne 'd17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc') { throw 'CLI license checksum mismatch' }
       - name: Build x64 NSIS installer
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
@@ -60,7 +46,11 @@ jobs:
           node scripts/verify-windows-update.cjs
           if ($LASTEXITCODE) { throw 'Windows update verification failed' }
           $bundle = 'dist/win-unpacked/resources/workbench'
-          if ((& "$bundle/codex-cli/bin/codex.exe" --version) -ne 'codex-cli 0.172.0') { throw 'Incorrect bundled CLI' }
+          if ((& "$bundle/codex-cli/bin/codex.exe" --version) -ne 'codex-cli 0.180.0') { throw 'Incorrect bundled CLI' }
+          if (!(Test-Path "$bundle/codex-cli/LICENSE")) { throw 'Missing Codex license' }
+          $env:INKFRAME_TEST_EXE = (Resolve-Path "dist/win-unpacked/*.exe" | Select-Object -First 1).Path
+          node test/relay-settings-smoke.cjs
+          if ($LASTEXITCODE) { throw 'Packaged Codex relay check failed' }
           foreach ($kind in 'character','head','redraw','faithful','scene','prop') {
             if (!(Test-Path "$bundle/skills/layered-svg-$kind/SKILL.md")) { throw "Missing skill: $kind" }
           }

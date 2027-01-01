@@ -17,7 +17,8 @@ function number(value) {
 
 function usageSummary(body) {
   const data = body?.data && typeof body.data === 'object' ? body.data : body;
-  if (!data || typeof data !== 'object' || data.isValid === false) return null;
+  if (!data || typeof data !== 'object' || data.isValid === false || body.isValid === false
+      || body.success === false || body.error || data.error || Number(body.code) >= 400) return null;
   const balance = number(data.remaining) ?? number(data.quota?.remaining)
     ?? number(data.balance) ?? number(data.available_balance);
   if (balance === null) return null;
@@ -48,9 +49,21 @@ async function readLimited(response) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-async function queryProviderBalance(baseUrl, key, request = fetch) {
+// A relay may report an empty account as HTTP 403. A missing usage
+// permission alone says nothing about whether the key can draw.
+function relayRejection(status, body) {
+  if (status >= 500 || status === 404 || status === 405) return '';
+  const error = body?.error ?? body;
+  const detail = [error?.code, error?.type, error?.message, body?.code, body?.message,
+    typeof error === 'string' && error].filter(Boolean).join(' ');
+  if (status === 402 || /insufficient[_ ](?:quota|balance|credits)|(?:quota|balance)[_ ](?:exhausted|insufficient)|(?:余额|额度)不足|欠费/i.test(detail)) return 'quota';
+  if (/invalid[_ ](?:api[_ ]?)?key|(?:api[_ ]?)?key[_ ](?:invalid|revoked|expired|not[_ ]found)|无效的?\s*(?:API\s*)?密钥|密钥(?:无效|已失效|已过期)/i.test(detail)) return 'invalid';
+  return status === 401 ? 'unauthorized' : '';
+}
+
+async function queryProviderBalance(baseUrl, key, request = fetch, timeoutMs = usageTimeout) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), usageTimeout);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await request(usageEndpoint(baseUrl), {
       method: 'GET',
@@ -59,12 +72,13 @@ async function queryProviderBalance(baseUrl, key, request = fetch) {
       signal: controller.signal,
     });
     if (response.status === 404 || response.status === 405) return { state: 'unsupported' };
+    const text = await readLimited(response);
+    let body;
+    try { body = JSON.parse(text); } catch { body = text; }
+    const rejection = relayRejection(response.status, body);
+    if (rejection === 'quota' || rejection === 'invalid') return { state: rejection };
     if (response.status === 401 || response.status === 403) return { state: 'unavailable' };
     if (!response.ok) return { state: 'error' };
-    const text = await readLimited(response);
-    if (text === null) return { state: 'unsupported' };
-    let body;
-    try { body = JSON.parse(text); } catch { return { state: 'unsupported' }; }
     return usageSummary(body) ?? { state: 'unsupported' };
   } catch {
     return { state: 'error' };
@@ -73,4 +87,4 @@ async function queryProviderBalance(baseUrl, key, request = fetch) {
   }
 }
 
-module.exports = { queryProviderBalance, usageEndpoint, usageSummary };
+module.exports = { queryProviderBalance, usageEndpoint, usageSummary, relayRejection };

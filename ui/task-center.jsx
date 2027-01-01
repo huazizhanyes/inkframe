@@ -2,10 +2,11 @@ import React, { useEffect, useState } from 'react';
 import { ArrowUpToLine, ChevronDown, ChevronUp, CircleAlert, CircleCheck, Clock3, GripVertical, HardDrive, ListChecks, Pause, Trash2, X } from 'lucide-react';
 import { modelLabel } from './settings.jsx';
 import './task-center.css';
+import { drawingLimit } from '../desktop/drawing-features.cjs';
 
 const api = window.workbench;
-const states = ['绘制中', '排队中', '已暂停', '失败', '已完成'];
-const icons = [null, Clock3, Pause, CircleAlert, CircleCheck];
+const states = ['绘制中', '排队中', '已暂停', '失败', '已完成', '待精修', '未复核'];
+const icons = [null, Clock3, Pause, CircleAlert, CircleCheck, CircleAlert, CircleAlert];
 
 function Tool({ icon: Icon, label, ...props }) {
   return <button className="icon-btn" title={label} aria-label={label} {...props}><Icon size={15}/></button>;
@@ -23,7 +24,7 @@ function taskState(task, retry, version) {
   if (task?.phase) return task.phase === 'queued' ? 1 : 0;
   if (task?.status === 'interrupted' || retry?.reason === 'interrupted') return 2;
   if (task?.status === 'failed' || retry) return 3;
-  return version ? 4 : -1;
+  return version?.adopted ? 6 : version?.review?.status === 'needs_work' ? 5 : version ? 4 : -1;
 }
 
 export function TaskCenter({ items, drawings, queue, close, attempt, locked, open }) {
@@ -38,8 +39,8 @@ export function TaskCenter({ items, drawings, queue, close, attempt, locked, ope
     const version = item.versions[0];
     const state = taskState(task, retry, version);
     if (state < 0) continue;
-    const model = task?.resumeSelection?.model || task?.model || retry?.model || version?.model;
-    const detail = state === 4 ? `V${version.number}` : task?.phase
+    const model = task?.model || retry?.model || version?.model;
+    const detail = state === 6 ? '已采用 · 未复核' : state === 5 ? version.review.notes : state === 4 ? `V${version.number}` : task?.phase
       ? task.resumeNotice || task.prompt || task.history?.prompt || retry?.prompt || (version ? '修改版' : '首次绘制')
       : task?.error || retry?.message;
     buckets[state].push({ item, task, state, model, detail, index: positions.get(task?.runId) });
@@ -51,7 +52,7 @@ export function TaskCenter({ items, drawings, queue, close, attempt, locked, ope
   function endDrag() { setDrag(''); setOver(''); }
   return <section className="modal work-dialog task-center" role="dialog" aria-label="任务中心" aria-modal="true"
     onKeyDown={e => { if (e.key === 'Escape') close(); }}>
-    <Header title="任务中心" icon={ListChecks} subtitle={`并行绘制 ${buckets[0].length} / 5　·　等待 ${queue.length}`} close={close}/>
+    <Header title="任务中心" icon={ListChecks} subtitle={`并行绘制 ${buckets[0].length} / ${drawingLimit}　·　等待 ${queue.length}`} close={close}/>
     <nav className="task-filters" aria-label="任务状态">
       {['全部', ...states].map((label, i) => <button key={label} aria-pressed={filter === i - 1} onClick={() => setFilter(i - 1)}>
         {label}{i > 0 && <small>{buckets[i - 1].length}</small>}

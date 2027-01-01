@@ -44,4 +44,4 @@ function checkImageSize(bytes) {
   }
 }
 
-module.exports = { checkImageSize };
+module.exports = { checkImageSize, dimensions };

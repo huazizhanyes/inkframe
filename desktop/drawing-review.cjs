@@ -19,12 +19,39 @@ async function comparePng(webContents, reference, mime, png, region) {
     'data:image/png;base64,' + png.toString('base64'),
   ];
   const result = await webContents.executeJavaScriptInIsolatedWorld(1001, [{ code: `
-    (${compareImages})(${JSON.stringify(sources)}, ${JSON.stringify(region)})
+    (${compareImages})(${JSON.stringify(sources)}, ${JSON.stringify(region)}, ${toneDetail})
   ` }]);
   return { png: Buffer.from(result.png, 'base64'), diagnostics: result.diagnostics };
 }
 
-async function compareImages(sources, region) {
+// Compare soft colour changes at the same scale on both sides. Ignore near
+// white canvas and hard contours so a flat fill with an outline doesn't count
+// as shading. This runs in the isolated renderer, with no Node dependencies.
+function toneDetail(left, right, width, height) {
+  const stride = width * 4;
+  function difference(pixels, i, step) {
+    return Math.abs(pixels[i - step] - pixels[i + step])
+      + Math.abs(pixels[i + 1 - step] - pixels[i + 1 + step])
+      + Math.abs(pixels[i + 2 - step] - pixels[i + 2 + step]);
+  }
+  function soft(pixels, i) {
+    const contrast = Math.max(difference(pixels, i, 8), difference(pixels, i, stride * 2));
+    return contrast >= 12 && contrast < 120;
+  }
+  let samples = 0, reference = 0, drawing = 0;
+  for (let y = 2; y < height - 2; y++) {
+    for (let x = 2; x < width - 2; x++) {
+      const i = y * stride + x * 4;
+      if (Math.min(right[i], right[i + 1], right[i + 2]) > 230) continue;
+      samples++;
+      if (soft(left, i)) reference++;
+      if (soft(right, i)) drawing++;
+    }
+  }
+  return { samples, reference, drawing };
+}
+
+async function compareImages(sources, region, measure) {
   const images = await Promise.all(sources.map(async src => {
     const image = new Image();
     image.src = src;
@@ -67,7 +94,8 @@ async function compareImages(sources, region) {
   }
   return {
     png: canvas.toDataURL('image/png').split(',')[1],
-    diagnostics: { version: 1, meanRgbDelta: delta / (width * height * 3 * 255) },
+    diagnostics: { version: 1, meanRgbDelta: delta / (width * height * 3 * 255),
+      ...(!region && { toneDetail: measure(left, right, width, height) }) },
   };
 }
 
@@ -89,4 +117,4 @@ function currentInlineReview(svg, comparison, text) {
     ? { ...review, mode: 'inline' } : null;
 }
 
-module.exports = { comparePng, digest, reviewRequired, renderComparison, readReview, currentInlineReview };
+module.exports = { comparePng, digest, reviewRequired, renderComparison, readReview, currentInlineReview, toneDetail };

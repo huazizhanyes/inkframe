@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { renderAsync } = require('@resvg/resvg-js');
 const { drawingFrame, observeDrawingPreview } = require('../desktop/drawing-preview.cjs');
-const { renderArguments, renderViews } = require('../desktop/drawing-render.cjs');
+const { renderArguments, renderBatches, renderViews } = require('../desktop/drawing-render.cjs');
 const { renderInProcess } = require('../desktop/drawing-render-process.cjs');
 const { currentInlineReview, digest, reviewRequired } = require('../desktop/drawing-review.cjs');
 
@@ -91,6 +91,33 @@ test('rejects paths, invalid crop bounds, unknown layers, invisible SVG and too 
   await assert.rejects(renderViews(svg, { views: [{ kind: 'crop', box: [0, 0, 0, 20] }] }), /裁切范围/);
   await assert.rejects(renderViews(svg, { views: [{ kind: 'layers', layers: ['missing'] }] }), /顶层图层/);
   await assert.rejects(renderViews(blank, {}), /空白/);
+});
+
+test('draft patches need an opted-in first draft, a hash and valid groups, without screenshots', () => {
+  const patch = { baseHash: digest(svg), replacements: ['<g id="arm"><circle r="5"/></g>'], previewOnly: true };
+  const local = { draftPatches: true };
+  assert.equal(renderArguments(patch, local).previewOnly, true);
+  assert.equal(renderArguments({ ...patch, nextLayer: ' arm ' }, local).nextLayer, 'arm');
+  assert.equal(renderArguments({ svg, nextLayer: 'arm' }, local).nextLayer, undefined);
+  for (const nextLayer of [null, false, ' '.repeat(3), 'x'.repeat(129), { id: 'arm' }]) {
+    assert.equal(renderArguments({ svg, nextLayer, previewOnly: true }, local).nextLayer, undefined);
+  }
+  assert.throws(() => renderArguments(patch));
+  for (const invalid of [{ svg }, { baseHash: '' }, { replacements: [] }, { views: [{ kind: 'full' }] }]) {
+    assert.throws(() => renderArguments({ ...patch, ...invalid }, local));
+  }
+});
+
+test('the local tool can batch overflow screenshots without resending the artwork', async () => {
+  const views = [...Array(3).fill({ kind: 'full' }), { kind: 'layers', layers: ['missing'] }];
+  const local = { allowSecondBatch: true };
+  assert.throws(() => renderArguments({ svg, views }));
+  assert.throws(() => renderArguments({ svg, views: Array(7).fill({ kind: 'full' }) }, local));
+  const request = renderArguments({ svg, views }, local);
+  const result = await renderBatches(svg, request.views);
+  assert.equal(result.frames.length, 3);
+  assert.equal(result.errors[0].index, 3);
+  assert.equal(result.svgHash, digest(svg));
 });
 
 test('publishes the first visible and complete draft from the current drawing folder', async () => {

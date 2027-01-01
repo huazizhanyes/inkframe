@@ -10,18 +10,19 @@ const numericArray = (length, description) => ({
 const renderTool = {
   type: 'function',
   name: renderToolName,
-  description: 'Submit a complete SVG with previewOnly to save an early work-in-progress without screenshots. Otherwise save the SVG as result.svg and return PNG screenshots. Omit svg to inspect the current result. Omit views for a full comparison.',
+  description: 'Submit a complete SVG with previewOnly to save a draft without screenshots. The first text line is JSON with svgHash and nextAction. When nextAction is end_turn, stop the current script and end this turn. Otherwise refine with replacements against svgHash, then omit previewOnly on final submission to save result.svg and return PNG screenshots. Omit both svg and replacements to inspect the current result.',
   inputSchema: {
     type: 'object',
     additionalProperties: false,
     properties: {
-      svg: { type: 'string', description: 'Optional complete, hand-drawn layered SVG. Saves only result.svg in this active drawing turn.' },
-      baseHash: { type: 'string', description: 'Current result.svg svgHash; required with replacements.' },
+      svg: { type: 'string', description: 'Optional complete, hand-drawn layered SVG for this active drawing turn.' },
+      baseHash: { type: 'string', description: 'Latest svgHash returned by the tool, required with replacements.' },
       replacements: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string' },
         description: 'Instead of svg, replace existing top-level groups. Each string is one complete g with its unchanged ID.' },
-      previewOnly: { type: 'boolean', description: 'Set true with svg and no views to show an early draft without requesting screenshots or marking it final.' },
+      previewOnly: { type: 'boolean', description: 'Save a draft without views. Use with svg, or replacements when a draft hash was returned. Omit on final submission.' },
       views: {
         type: 'array', minItems: 1, maxItems: 3,
+        description: 'Up to 3 screenshots per call. For more, call again with only views, without resending the SVG.',
         items: {
           type: 'object', additionalProperties: false,
           properties: {
@@ -43,37 +44,107 @@ const renderTool = {
     },
   },
 };
+// Existing sessions can keep calling the original tool. An optional hint on a
+// preview does not require an extra turn or any modification of the SVG.
+const focusedRenderTool = {
+  ...renderTool, description: renderTool.description.replace('PNG screenshots', 'screenshots')
+    + ' Use read="index", "svg" or "layers" for current UTF-8 data without a shell or file path.', inputSchema: {
+    ...renderTool.inputSchema,
+    properties: {
+      ...renderTool.inputSchema.properties,
+      read: { type: 'string', enum: ['index', 'svg', 'layers'], description: 'Read only. Omit submission and view fields. Use layerIds with layers.' },
+      layerIds: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 8 },
+      offset: { type: 'integer', minimum: 0, description: 'Continue a long read at the returned nextOffset with baseHash.' },
+      resend: { type: 'boolean', description: 'Use with views only if the previous screenshot was not received.' },
+      nextLayer: { type: 'string', description: 'Optional on previewOnly: the ID of the existing top-level g you plan to refine next. Omit if uncertain.' },
+    },
+  },
+};
 const serializer = new XMLSerializer();
 
-function renderArguments(args) {
+function readDrawingSource(svg, args) {
+  if (!svg) throw new Error('当前还没有可读取的底稿。');
+  const { read, layerIds, baseHash, offset = 0 } = args;
+  if (!['index', 'svg', 'layers'].includes(read) || Object.keys(args).some(k => !['read', 'baseHash', 'layerIds', 'offset'].includes(k))
+    || !Number.isSafeInteger(offset) || offset < 0 || offset && !baseHash
+    || read !== 'layers' && layerIds !== undefined) throw new Error('读稿时仅传 read、可选的 baseHash 和分组 ID 或续读位置。');
+  const hash = createHash('sha256').update(svg).digest('hex');
+  if (baseHash !== undefined && baseHash !== hash) throw new Error('底稿已更新，请按最新 svgHash 读取。');
+  const { root, layers, viewBox } = readSvg(svg);
+  if (read === 'index') return { svgHash: hash, viewBox, layerIds: layers.map(layer => layer.id) };
+  let source = svg;
+  if (read === 'layers') {
+    const groups = new Map(Array.from(root.childNodes).filter(node => node.localName === 'g')
+      .map(node => [node.getAttribute('id'), node]));
+    if (!Array.isArray(layerIds) || !layerIds.length || layerIds.length > 8
+      || layerIds.some(id => !groups.has(id)) || new Set(layerIds).size !== layerIds.length) {
+      throw new Error('请从 read:"index" 返回的顶层图层中选择 1 到 8 个不同的 layerIds。');
+    }
+    source = layerIds.map(id => serializer.serializeToString(groups.get(id))).join('\n');
+  }
+  if (offset >= source.length || /[\uDC00-\uDFFF]/.test(source[offset])) throw new Error('请使用工具返回的 nextOffset 续读。');
+  let end = Math.min(source.length, offset + 24000);
+  if (/[\uDC00-\uDFFF]/.test(source[end])) end--;
+  return { svgHash: hash, source: source.slice(offset, end), ...(end < source.length && { nextOffset: end }) };
+}
+
+// Keep a machine-readable receipt on the first line, including when Codex
+// exposes dynamic tool output as a string to its code execution environment.
+function renderReceipt(svgHash, { file, phase, nextAction, message, images = [], ...details }) {
+  return { success: true, contentItems: [{ type: 'inputText',
+    text: JSON.stringify({ success: true, svgHash, file, phase, nextAction, ...details })
+      + (message ? '\n' + message : '') }, ...images] };
+}
+
+function renderFailure(error, { svgHash, phase, ended = false } = {}) {
+  const code = ended ? 'turn_ended' : error.duplicateId ? 'duplicate_id'
+    : error.reference ? 'missing_reference' : error.canvasMismatch ? 'canvas_mismatch' : 'invalid_submission';
+  const message = error.message || '绘制提交失败，上一份有效稿件仍然保留。';
+  return { success: false, contentItems: [{ type: 'inputText',
+    text: JSON.stringify({ success: false, svgHash, phase,
+      nextAction: ended ? 'end_turn' : 'fix_submission', error: { code, message } }) + '\n' + message }] };
+}
+
+function renderArguments(args, { draftPatches = false, allowSecondBatch = false } = {}) {
   if (!args || typeof args !== 'object' || Array.isArray(args)
-    || Object.keys(args).some(key => !['svg', 'views', 'previewOnly', 'baseHash', 'replacements'].includes(key))
+    || Object.keys(args).some(key => !['svg', 'views', 'previewOnly', 'baseHash', 'replacements', 'nextLayer'].includes(key))
     || Object.hasOwn(args, 'svg') && typeof args.svg !== 'string'
     || Object.hasOwn(args, 'previewOnly') && typeof args.previewOnly !== 'boolean'
-    || args.previewOnly && (typeof args.svg !== 'string' || Object.hasOwn(args, 'views'))) throw new Error('截图工具参数无效。');
+    || args.previewOnly && (Object.hasOwn(args, 'views')
+      || typeof args.svg !== 'string' && !(draftPatches && Array.isArray(args.replacements)))) throw new Error('截图工具参数无效。');
   if (Object.hasOwn(args, 'replacements') || Object.hasOwn(args, 'baseHash')) {
-    if (args.svg !== undefined || args.previewOnly || typeof args.baseHash !== 'string' || !/^[a-f0-9]{64}$/.test(args.baseHash)
+    if (args.svg !== undefined || args.previewOnly && !draftPatches || typeof args.baseHash !== 'string' || !/^[a-f0-9]{64}$/.test(args.baseHash)
       || !Array.isArray(args.replacements) || !args.replacements.length || args.replacements.length > 8
       || args.replacements.some(group => typeof group !== 'string') || args.replacements.join('').length > 8 * 1024 * 1024) {
       throw new Error('局部修订需要当前 svgHash 和 1 到 8 个完整图层，不可同时提交整稿。');
     }
   }
   const { svg, previewOnly = false, views = [{ kind: 'full' }] } = args;
-  if (!Array.isArray(views) || !views.length || views.length > 3
+  if (!Array.isArray(views) || !views.length || views.length > (allowSecondBatch ? 6 : 3)
     || views.some(view => !view || typeof view !== 'object' || Array.isArray(view)
       || Object.keys(view).some(key => !['kind', 'box', 'layers', 'rotations'].includes(key)))) {
     throw new Error('每次可请求 1 到 3 张有效截图。');
   }
-  return { svg, views, previewOnly, ...(args.replacements && { replacements: args.replacements, baseHash: args.baseHash }) };
+  const nextLayer = previewOnly && typeof args.nextLayer === 'string' && args.nextLayer.length <= 128 && args.nextLayer.trim();
+  return { svg, views, previewOnly, ...(nextLayer && { nextLayer }),
+    ...(args.replacements && { replacements: args.replacements, baseHash: args.baseHash }) };
 }
 
 function replaceGroups(source, { baseHash, replacements }) {
   if (createHash('sha256').update(source).digest('hex') !== baseHash) throw new Error('底稿已更新，请按最新 svgHash 修订。');
   const { root } = readSvg(source);
   const available = new Map(Array.from(root.childNodes).filter(node => node.localName === 'g').map(node => [node.getAttribute('id'), node]));
-  for (const xml of replacements) {
-    const { root: wrapper } = readSvg('<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" '
-      + 'xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1 1">' + xml + '</svg>');
+  for (const [index, xml] of replacements.entries()) {
+    let wrapper;
+    try {
+      wrapper = readSvg('<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" '
+        + 'xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1 1">' + xml + '</svg>').root;
+    } catch (error) {
+      const id = /^\s*<g\b[^>]*?\s+id=["']([\w:.-]{1,128})["']/.exec(xml)?.[1];
+      const hint = /tag mismatch|unclosed/i.test(error.message) ? '请核对每个标签的闭合与嵌套。' : '';
+      error.message = 'replacements[' + index + ']' + (id ? ' 图层 ' + id : '') + ' 无效，整批未写入。' + hint + error.message;
+      throw error;
+    }
     const children = Array.from(wrapper.childNodes).filter(node => node.nodeType === 1);
     const id = children[0]?.getAttribute('id');
     if (children.length !== 1 || children[0].localName !== 'g' || !available.has(id)) throw new Error('只能替换现有顶层 g，每个 ID 限一次。');
@@ -96,13 +167,13 @@ function canvasBox(box, source) {
   return box;
 }
 
-function prepareView(info, view) {
+function prepareView(info, view, layerLimit = 24) {
   const root = info.root.cloneNode(true);
   const groups = new Map(Array.from(root.childNodes).filter(node => node.nodeType === 1 && node.localName === 'g')
     .map(node => [node.getAttribute('id'), node]));
   const box = canvasBox(view.box, info.viewBox);
   if (view.kind === 'layers') {
-    if (!Array.isArray(view.layers) || !view.layers.length || view.layers.length > 24 || view.layers.some(id => !groups.has(id))) {
+    if (!Array.isArray(view.layers) || !view.layers.length || view.layers.length > layerLimit || view.layers.some(id => !groups.has(id))) {
       throw new Error('请提供存在于 result.svg 的顶层图层 ID。');
     }
     for (const [id, group] of groups) {
@@ -202,6 +273,27 @@ async function fitPose(view, signal) {
   return { ...view, viewBox, box: view.box === view.viewBox ? viewBox : view.box };
 }
 
+// Local Codex may attach extra inspection views to an expensive SVG submission.
+// Keep the validated artwork and process at most two batches under one deadline.
+async function renderBatches(svg, views, fullComparison, signal, cropComparison) {
+  if (views.length <= 3) return renderViews(svg, { views }, fullComparison, signal, cropComparison);
+  if (views.length > 6) throw new Error('请把截图请求分开提交，每次最多 3 张。');
+  const frames = [], errors = [];
+  for (let index = 0; index < views.length; index += 3) {
+    const batch = views.slice(index, index + 3);
+    try {
+      const result = await renderViews(svg, { views: batch }, fullComparison, signal, cropComparison);
+      frames.push(...result.frames);
+      errors.push(...result.errors.map(error => ({ ...error, index: index + error.index })));
+    } catch (error) {
+      signal?.throwIfAborted();
+      errors.push({ index, kind: batch[0].kind, message: '这批截图失败，' + error.message });
+    }
+  }
+  if (!frames.length) throw new Error(errors.map(error => error.message).join('；'));
+  return { svgHash: createHash('sha256').update(svg).digest('hex'), frames, errors };
+}
+
 async function renderViews(svg, args, fullComparison, signal = AbortSignal.timeout(15000), cropComparison) {
   const { views } = renderArguments(args);
   const info = readSvg(svg);
@@ -247,4 +339,10 @@ function isolatedSvg(info, ids, size) {
   return sizedSvg(view, ...sizeFor(info.viewBox, size));
 }
 
-module.exports = { replaceGroups, inspectParts, isolatedSvg, renderToolName, renderTool, renderArguments, renderViews, rasterize, isDrawable };
+function isolatedSvgAtSize(info, ids, width, height) {
+  // Artwork exports can contain more layers than a drawing tool screenshot.
+  const view = prepareView(info, { kind: 'layers', layers: ids }, info.layers.length);
+  return sizedSvg(view, width, height);
+}
+
+module.exports = { readDrawingSource, replaceGroups, inspectParts, isolatedSvg, isolatedSvgAtSize, sizedSvg, renderToolName, renderTool, focusedRenderTool, renderReceipt, renderFailure, renderArguments, renderBatches, renderViews, rasterize, isDrawable };

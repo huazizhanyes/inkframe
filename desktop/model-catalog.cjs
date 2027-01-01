@@ -1,5 +1,6 @@
 const { providerUrl } = require('./providers.cjs');
 const { fixAstra } = require('./codex.cjs');
+const { relayRejection } = require('./provider-balance.cjs');
 
 function apiBase(protocol, value) {
   const url = new URL(providerUrl(value.trim()));
@@ -20,7 +21,16 @@ async function discover(protocol, baseUrl, key, { drawing = false } = {}) {
       await response.body?.cancel();
       response = await fetch(new URL('/models', baseUrl), { headers, signal, redirect: 'error' });
     }
-    if (!response.ok) throw new Error('模型列表请求失败（HTTP ' + response.status + '），请检查地址、密钥及渠道权限。');
+    if (!response.ok) {
+      const error = new Error('模型列表请求失败（HTTP ' + response.status + '），请检查地址、密钥及渠道权限。');
+      if (drawing) {
+        const text = await readBody(response, 65536).then(bytes => bytes.toString()).catch(() => '');
+        let body;
+        try { body = JSON.parse(text); } catch { body = text; }
+        error.rejection = relayRejection(response.status, body);
+      }
+      throw error;
+    }
     const data = JSON.parse((await readBody(response, 4 * 1024 * 1024)).toString());
     const entries = gemini ? data.models : data.data ?? data.models ?? (Array.isArray(data) ? data : []);
     if (!Array.isArray(entries)) throw new Error('模型目录格式无效。');
@@ -30,7 +40,10 @@ async function discover(protocol, baseUrl, key, { drawing = false } = {}) {
       if (typeof id !== 'string' || !id || /\s/.test(id) || id.length > 200) continue;
       if (drawing && (item.hidden || /(?:^|[-_/])(?:image|images|imagen|dall-e|flux|embedding|tts|whisper|sora|audio|moderation)(?:[-_.\/]|$)/i.test(id))) continue;
       const inputs = item.input_modalities ?? item.inputModalities ?? item.architecture?.input_modalities;
-      models.set(id, { id, ...(Array.isArray(inputs) && inputs.length > 0 && { image: inputs.includes('image') }) });
+      const levels = item.supported_reasoning_levels ?? item.efforts;
+      const efforts = Array.isArray(levels) && levels.map(level => level?.effort ?? level)
+        .filter(level => ['low', 'medium', 'high', 'xhigh'].includes(level));
+      models.set(id, { id, ...(efforts?.length && { efforts }), ...(Array.isArray(inputs) && inputs.length > 0 && { image: inputs.includes('image') }) });
     }
     const token = gemini && data.nextPageToken;
     if (!token) break;
@@ -55,31 +68,36 @@ async function readBody(response, limit) {
   return Buffer.concat(chunks, size);
 }
 
-// A relay's own directory is authoritative. Codex may only know its bundled
-// defaults, but can supply reasoning levels for IDs that both sources report.
-function mergeCatalog(codex, remote, configured) {
-  const metadata = new Map(codex.map(item => [item.id, item]));
-  const models = remote ? remote.map(item => ({ name: item.id, image: true, ...metadata.get(item.id), ...item })) : [...codex];
+function mergeCatalog(list, configured, relay = false) {
+  const models = relay ? list.map(item => ({ name: item.id, image: true, ...item })) : [...list];
   if (configured && !models.some(item => item.id === configured)) {
-    models.unshift(metadata.get(configured) ?? { id: configured, name: configured, image: true });
+    models.unshift({ id: configured, name: configured, image: true });
   }
-  return models.map(fixAstra);
+  return models.map(model => {
+    // The relay often lists just model IDs. Preserve the existing reasoning
+    // picker for the built-in choices, unless it supplies explicit capabilities.
+    if (relay && !model.efforts?.length && /^(?:gpt-)?6\.2-(?:sol|astra)$/i.test(model.id)) {
+      return { ...model, efforts: ['low', 'medium', 'high', 'xhigh'] };
+    }
+    return fixAstra(model);
+  });
 }
 
 // One cache per live connection, shared by the picker, classification and drawing.
 // A fingerprint change (including a change of account) invalidates the entire entry.
 const catalogs = new WeakMap();
 async function drawingCatalog(server, fingerprint, { profile, getKey, configured, refresh = false }) {
-  let cache = catalogs.get(server);
+  const owner = profile ?? server;
+  let cache = catalogs.get(owner);
   if (cache?.fingerprint !== fingerprint) {
     cache = { fingerprint };
-    catalogs.set(server, cache);
+    catalogs.set(owner, cache);
   }
   if (cache.pending) return cache.pending;
   if (!refresh && cache.result && Date.now() < cache.until) return cache.result;
   cache.pending = (async () => {
     const [cli, extra] = await Promise.allSettled([
-      server.models(),
+      profile ? [] : server.models(),
       profile ? Promise.resolve().then(getKey).then(key => discover('responses', profile.baseUrl, key, { drawing: true }))
         : refresh ? server.refreshModels() : undefined,
     ]);
@@ -90,22 +108,23 @@ async function drawingCatalog(server, fingerprint, { profile, getKey, configured
     let warning = '';
     if (extra.status === 'rejected') {
       warning = (profile ? '中转站模型目录请求失败' : '本机 Codex 无法主动刷新目录') +
-        (fallback ? '，保留上次列表。' : '，暂用 Codex 可读取的模型。');
+        (fallback ? '，保留上次列表。' : profile ? '，暂用已配置的模型。' : '，暂用 Codex 可读取的模型。');
     } else if (cli.status === 'rejected') warning = 'Codex 模型列表读取失败，部分模型信息可能不完整。';
     let models;
     if (profile) {
-      models = extra.value ? mergeCatalog(cli.value ?? [], extra.value, profile.model)
-        : fallback ?? mergeCatalog(cli.value ?? [], null, profile.model);
+      models = extra.value ? mergeCatalog(extra.value, profile.model, true)
+        : fallback ?? mergeCatalog([], profile.model, true);
     } else {
       const byId = new Map();
       for (const list of [warning ? fallback : null, cli.value, cache.localRefresh]) {
         for (const item of list ?? []) byId.set(item.id, { ...byId.get(item.id), ...item });
       }
-      models = mergeCatalog([...byId.values()], null, configured);
+      models = mergeCatalog([...byId.values()], configured);
     }
     if (!models.length) throw new Error('暂时无法读取模型，请检查连接后刷新。');
     cache.until = Date.now() + (warning ? 60000 : 15 * 60000);
-    cache.result = { models, warning };
+    const rejection = extra.reason?.rejection;
+    cache.result = { models, warning, ...(rejection && { rejection }) };
     return cache.result;
   })().finally(() => { cache.pending = null; });
   return cache.pending;

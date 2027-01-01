@@ -11,11 +11,6 @@ const round = value => Number(value.toFixed(7));
 const localRef = value => value?.match(/^url\(\s*['"]?#([^)'"]+)['"]?\s*\)$/)?.[1];
 const matrix = values => '<matrix><Matrix ' + ['a', 'b', 'c', 'd', 'tx', 'ty']
   .map((key, index) => key + '="' + round(values[index]) + '"').join(' ') + '/></matrix>';
-function inverse([a, b, c, d, x, y]) {
-  const determinant = a * d - b * c;
-  if (!Number.isFinite(determinant) || !determinant) throw new Error('重复纹理的坐标变换不可逆。');
-  return [d, -b, -c, a, c * y - d * x, b * x - a * y].map(value => value / determinant);
-}
 const alpha = (node, key, fallback = 1) => {
   const raw = node.getAttribute(key);
   if (raw === null) return fallback;
@@ -24,7 +19,7 @@ const alpha = (node, key, fallback = 1) => {
   return Math.max(0, Math.min(1, value));
 };
 
-function gradientPaint(node, bounds, opacity) {
+function gradientPaint(node, bounds, opacity, placement) {
   const objectBox = node.getAttribute('gradientUnits') !== 'userSpaceOnUse';
   const [left, top, right, bottom] = bounds;
   const w = right - left, h = bottom - top;
@@ -33,7 +28,7 @@ function gradientPaint(node, bounds, opacity) {
   const radial = node.localName === 'radialGradient';
   const coordinate = (key, fallback) => {
     const raw = node.getAttribute(key);
-    if (raw === null && objectBox) return fallback;
+    if (raw === null && (objectBox || fallback === 0)) return fallback;
     if (objectBox) return alpha(node, key, fallback);
     if (raw === null || raw.endsWith('%')) throw new Error('用户坐标渐变需要明确的数值坐标。');
     return number(node, key);
@@ -68,7 +63,71 @@ function gradientPaint(node, bounds, opacity) {
   });
   if (!entries.length) return '';
   const name = radial ? 'RadialGradient' : 'LinearGradient';
-  return `<${name} spreadMethod="${spread}"${focal}>${matrix(mapping.toArray())}${entries.join('')}</${name}>`;
+  const paintMatrix = placement ? transforms('').matrix(placement).matrix(mapping.toArray()) : mapping;
+  return `<${name} spreadMethod="${spread}"${focal}>${matrix(paintMatrix.toArray())}${entries.join('')}</${name}>`;
+}
+
+// Animate fills a specific side of each edge. SVG chooses the filled region by
+// winding, so even-odd holes may run in exactly the same direction as the rim.
+function editableEdges(path, filled, stroked, rule) {
+  if (!filled) return edgeGeometry(path, false, stroked, false);
+  const contours = [];
+  let current, start;
+  for (const segment of path.segments) {
+    const [op, ...args] = segment;
+    if (op === 'M') {
+      start = args;
+      contours.push({ segments: [], points: [start], area: 0 });
+    }
+    const contour = contours.at(-1);
+    contour.segments.push(segment);
+    const end = op === 'Z' ? start : op === 'H' ? [args[0], current[1]]
+      : op === 'V' ? [current[0], args[0]] : args.slice(-2);
+    // Sample only for orientation and containment. Export the actual curves.
+    if (op === 'C' || op === 'Q') {
+      for (let i = 1; i < 8; i++) {
+        const t = i / 8, u = 1 - t;
+        contour.points.push([0, 1].map(k => op === 'C'
+          ? u ** 3 * current[k] + 3 * u * u * t * args[k] + 3 * u * t * t * args[k + 2] + t ** 3 * end[k]
+          : u * u * current[k] + 2 * u * t * args[k] + t * t * end[k]));
+      }
+    }
+    if (op !== 'M') contour.points.push(end);
+    current = end;
+  }
+  for (const c of contours) {
+    let prev = c.points.at(-1);
+    c.left = c.right = prev[0];
+    c.top = c.bottom = prev[1];
+    for (const p of c.points) {
+      c.left = Math.min(c.left, p[0]); c.right = Math.max(c.right, p[0]);
+      c.top = Math.min(c.top, p[1]); c.bottom = Math.max(c.bottom, p[1]);
+      c.area += prev[0] * p[1] - prev[1] * p[0];
+      prev = p;
+    }
+  }
+  let checks = 0;
+  return contours.map(c => {
+    const [x, y] = c.points[0];
+    let winding = 0;
+    for (const outer of contours) {
+      if (++checks > 4000000) throw new Error('复合轮廓过于复杂，请拆分路径。');
+      // Compound roofs, leaves etc. may start inside a neighbour and then
+      // extend beyond it. Only a wholly contained contour can form a hole.
+      if (c.left < outer.left || c.right > outer.right || c.top < outer.top || c.bottom > outer.bottom) continue;
+      if (Math.abs(outer.area) <= Math.abs(c.area)) continue;
+      let inside = false, prev = outer.points.at(-1);
+      checks += outer.points.length;
+      for (const [px, py] of outer.points) {
+        if ((py > y) !== (prev[1] > y) && x < px + (prev[0] - px) * (y - py) / (prev[1] - py)) inside = !inside;
+        prev = [px, py];
+      }
+      if (inside) winding += Math.sign(outer.area);
+    }
+    const hole = rule === 'evenodd' ? winding % 2 !== 0 : winding !== 0;
+    const boundary = rule === 'evenodd' || !winding || winding + Math.sign(c.area) === 0;
+    return boundary || stroked ? edgeGeometry(c, boundary && filled, stroked, (c.area < 0) !== hole) : '';
+  }).join('');
 }
 
 function edgeGeometry(path, filled, stroked, reverse) {
@@ -120,10 +179,10 @@ function edgeGeometry(path, filled, stroked, reverse) {
     current = to;
   }
   close();
-  const fill = filled ? (reverse ? ' fillStyle0="1"' : ' fillStyle1="1"') : '';
+  const fill = filled ? ` fillStyle${reverse ? 0 : 1}="${filled}"` : '';
   const ordinary = edge.filter(piece => piece.stroke).map(piece => piece.data).join('');
   const closure = edge.filter(piece => !piece.stroke).map(piece => piece.data).join('');
-  return (ordinary ? `<Edge${fill}${stroked ? ' strokeStyle="1"' : ''} edges="${ordinary}"/>` : '')
+  return (ordinary ? `<Edge${fill}${stroked ? ' strokeStyle="' + stroked + '"' : ''} edges="${ordinary}"/>` : '')
     + (closure ? `<Edge${fill} edges="${closure}"/>` : '') + cubics.join('');
 }
 
@@ -132,7 +191,101 @@ const defaults = { fill: 'black', stroke: 'none', color: 'black', display: 'inli
   'stroke-linejoin': 'miter', 'stroke-miterlimit': '4', 'fill-rule': 'nonzero',
   'stroke-dasharray': 'none', 'paint-order': 'normal' };
 
-function svgLayers(root, viewBox, addMaskedSymbol) {
+// Animate merges all loose edges in a frame into a single shape. Giving
+// each path its own style table loses colors even for disjoint artwork.
+function shapeXml(parts, placement) {
+  const fills = new Map(), strokes = new Map();
+  function index(styles, value) {
+    if (!value) return 0;
+    if (!styles.has(value)) styles.set(value, styles.size + 1);
+    return styles.get(value);
+  }
+  function styles(entries, name, tag) {
+    if (!entries.size) return '';
+    return '<' + name + '>' + Array.from(entries, ([paint, id]) =>
+      `<${tag} index="${id}">${paint}</${tag}>`).join('') + '</' + name + '>';
+  }
+  const edges = parts.map(({ path, fill, stroke, rule }) => {
+    const f = index(fills, fill), s = index(strokes, stroke);
+    return placement ? edgeGeometry(path, f, s, false) : editableEdges(path, f, s, rule);
+  }).join('');
+  if (!edges) return '';
+  return (placement ? '<DOMShape isDrawingObject="true">' + matrix(placement) : '<DOMShape>')
+    + styles(fills, 'fills', 'FillStyle') + styles(strokes, 'strokes', 'StrokeStyle')
+    + '<edges>' + edges + '</edges></DOMShape>';
+}
+
+// Slanted strokes and foliage often have overlapping rectangular bounds
+// even when the actual shapes are far apart. Test a few more axes before
+// making another layer. Include curve controls so the bounds are conservative.
+const axes = Array.from({ length: 12 }, (_, i) => [Math.cos(i * Math.PI / 12), Math.sin(i * Math.PI / 12)]);
+function projections(part) {
+  const bounds = axes.map(() => [Infinity, -Infinity]);
+  const pad = part.width / 2 + 0.1;
+  part.path.iterate(([op, ...args], _index, x, y) => {
+    if (op === 'H') args.push(y);
+    if (op === 'V') args.unshift(x);
+    for (let i = 0; i < args.length; i += 2) {
+      for (let j = 0; j < axes.length; j++) {
+        const p = axes[j][0] * args[i] + axes[j][1] * args[i + 1];
+        bounds[j][0] = Math.min(bounds[j][0], p - pad);
+        bounds[j][1] = Math.max(bounds[j][1], p + pad);
+      }
+    }
+  });
+  return bounds;
+}
+
+function overlaps(a, b) {
+  for (let i = 0; i < a.length; i++) {
+    if (a[i][1] < b[i][0] || b[i][1] < a[i][0]) return false;
+  }
+  return true;
+}
+
+// Put each item immediately above its highest overlapping predecessor.
+// A single SVG layer can require several native layers.
+function shapeRows(parts) {
+  const rows = [];
+  for (const part of parts) {
+    const box = projections(part);
+    let i = rows.length;
+    while (i && !rows[i - 1].boxes.some(q => overlaps(q, box))) i--;
+    const row = rows[i] ??= { boxes: [], parts: [] };
+    row.boxes.push(box);
+    row.parts.push(part);
+  }
+  return rows.map(row => row.parts);
+}
+
+const wrapGroup = content => content ? '<DOMGroup><members>' + content + '</members></DOMGroup>' : '';
+
+function groupedShapes(items) {
+  const output = [];
+  let parts = [];
+  function flush() {
+    // A bare fill and a bare line can share the group's bottom plane,
+    // since neither can overwrite the other's style table.
+    const rows = shapeRows(parts);
+    const pair = !output.length && rows.length === 2
+      && rows[0].every(p => !p.stroke) && rows[1].every(p => !p.fill);
+    for (const row of rows) {
+      const shape = shapeXml(row);
+      if (shape) output.push(!output.length || pair ? shape : wrapGroup(shape));
+    }
+    parts = [];
+  }
+  for (const item of items) {
+    if (typeof item === 'string') {
+      flush();
+      output.push(item);
+    } else parts.push(item);
+  }
+  flush();
+  return wrapGroup(output.join(''));
+}
+
+function svgLayers(root, viewBox, grouped, editable = false) {
   const [x, y] = viewBox;
   const definitions = new Map(Array.from(root.getElementsByTagName('*'))
     .map(node => [node.getAttribute('id'), node]).filter(([id]) => id));
@@ -144,7 +297,7 @@ function svgLayers(root, viewBox, addMaskedSymbol) {
     const target = href?.startsWith('#') && definitions.get(href.slice(1));
     if (!target) throw new Error('找不到 <use> 引用的本地图形。');
     if (activeReferences.has(target)) throw new Error('<use> 包含循环引用。');
-    if (activeReferences.size >= 32 || ++referenceCount > 4096) throw new Error('<use> 引用数量超出 FLA 导出范围。');
+    if (activeReferences.size >= 32 || ++referenceCount > 8192) throw new Error('<use> 引用数量超出 FLA 导出范围。');
     const positioned = transforms('').matrix(mapping).translate(number(node, 'x'), number(node, 'y')).toArray();
     activeReferences.add(target);
     try { return render(target, positioned); }
@@ -160,7 +313,7 @@ function svgLayers(root, viewBox, addMaskedSymbol) {
     return next;
   }
 
-  function draw(node, inherited, parentMatrix, parentOpacity, insideClip = false) {
+  function draw(node, inherited, parentMatrix, parentOpacity, items) {
     // Definitions can also be inline siblings of the shapes that reference them.
     if (['title', 'desc', 'defs', 'clipPath', 'linearGradient', 'radialGradient', 'pattern', 'mask'].includes(node.localName)) return '';
     const props = attributes(node, inherited);
@@ -168,124 +321,72 @@ function svgLayers(root, viewBox, addMaskedSymbol) {
     const opacity = parentOpacity * alpha(node, 'opacity');
     if (!opacity) return '';
     for (const key of ['mask', 'filter', 'marker-start', 'marker-mid', 'marker-end', 'vector-effect']) {
+      if (key === 'vector-effect' && node.getAttribute(key) === 'non-scaling-stroke') continue;
       if (node.hasAttribute(key) && node.getAttribute(key) !== 'none') throw new Error('暂不支持 ' + key + '。');
     }
     const combined = transforms(node.getAttribute('transform') ?? '');
     const mapping = transforms('').matrix(parentMatrix).matrix(combined.toArray()).toArray();
-    const clip = node.getAttribute('clip-path');
-    if (clip && clip !== 'none' && !insideClip) {
-      const definition = definitions.get(localRef(clip));
-      if (!addMaskedSymbol || definition?.localName !== 'clipPath'
-        || definition.getAttribute('clipPathUnits') === 'objectBoundingBox') throw new Error('暂不支持该 clip-path。');
-      const name = node.getAttribute('aria-label') || node.getAttribute('id') || definition.getAttribute('id');
-      const content = draw(node, inherited, parentMatrix, parentOpacity, true);
-      const clipMatrix = transforms('').matrix(mapping).matrix(transforms(definition.getAttribute('transform') ?? '').toArray()).toArray();
-      const mask = children(definition).map(child => drawMask(child, clipMatrix)).join('');
-      return addMaskedSymbol(name, mask, content);
+    if (node.localName === 'g') {
+      const named = node.hasAttribute('aria-label') || node.hasAttribute('inkscape:label') || node.hasAttribute('id');
+      const group = grouped && (node.parentNode === root || named && !activeReferences.size);
+      const members = group ? [] : items;
+      for (const child of children(node)) draw(child, props, mapping, opacity, members);
+      if (group && members.length) items.push(groupedShapes(members));
+      return;
     }
-    if (node.localName === 'g') return children(node).map(child => draw(child, props, mapping, opacity)).join('');
-    if (node.localName === 'use') return drawUse(node, mapping, (target, positioned) => draw(target, props, positioned, opacity));
+    if (node.localName === 'use') return drawUse(node, mapping, (target, positioned) => draw(target, props, positioned, opacity, items));
     if (props.visibility !== 'visible') return '';
     if (props['stroke-dasharray'] !== 'none' || props['paint-order'] !== 'normal') throw new Error('暂不支持虚线或自定义绘制顺序。');
     const data = pathData(node);
     if (!data) return '';
-    const path = normalizedPath(data);
-    const bounds = () => svgPathBbox(path.toString());
-    const fillDefinition = definitions.get(localRef(props.fill));
-    const pattern = fillDefinition?.localName === 'pattern';
+    // Animate merges editable artwork using the edge coordinates directly.
+    // Resolve transforms on the edges and paint together before that merge.
+    const placement = editable ? mapping : null;
+    const path = normalizedPath(data, placement);
+    const bounds = () => svgPathBbox(normalizedPath(data).toString());
+
     const amount = key => alpha(node, key + '-opacity', Number(props[key + '-opacity'].replace('%', ''))
       / (props[key + '-opacity'].endsWith('%') ? 100 : 1)) * opacity;
     function paint(key) {
       const raw = props[key] === 'currentColor' ? props.color : props[key];
       if (raw === 'none' || (key === 'fill' && node.localName === 'line')) return '';
       const definition = definitions.get(localRef(raw));
-      if (['linearGradient', 'radialGradient'].includes(definition?.localName)) return gradientPaint(definition, bounds(), amount(key));
+      if (['linearGradient', 'radialGradient'].includes(definition?.localName)) return gradientPaint(definition, bounds(), amount(key), placement);
       const color = paintColor(raw);
       if (!color) throw new Error('暂不支持填充或描边 ' + raw + '。');
       return `<SolidColor color="${color.hex}" alpha="${round(amount(key) * color.alpha)}"/>`;
     }
-    const fill = pattern && addMaskedSymbol ? '' : paint('fill');
+    const fill = paint('fill');
     const stroke = paint('stroke');
-    let strokeStyle = '';
+    let strokeStyle = '', weight = 0;
     if (stroke) {
-      const weight = Number(props['stroke-width'].replace(/px$/, ''));
+      weight = Number(props['stroke-width'].replace(/px$/, ''));
       const cap = { butt: 'none', round: 'round', square: 'square' }[props['stroke-linecap']];
       const join = props['stroke-linejoin'];
       const miter = Number(props['stroke-miterlimit']);
       if (!Number.isFinite(weight) || !cap || !['round', 'bevel', 'miter'].includes(join) || !Number.isFinite(miter)) {
         throw new Error('暂不支持该描边属性。');
       }
-      if (weight > 0) strokeStyle = `<strokes><StrokeStyle index="1"><SolidStroke weight="${weight}" caps="${cap}" joints="${join}" miterLimit="${miter}"><fill>${stroke}</fill></SolidStroke></StrokeStyle></strokes>`;
+      const scale = node.getAttribute('vector-effect') === 'non-scaling-stroke' ? ' scaleMode="none"' : '';
+      if (editable && !scale) weight = round(weight * Math.hypot(...mapping.slice(0, 4)) / Math.SQRT2);
+      if (weight > 0) strokeStyle = `<SolidStroke${scale} weight="${weight}" caps="${cap}" joints="${join}" miterLimit="${miter}"><fill>${stroke}</fill></SolidStroke>`;
     }
-    const texture = pattern && addMaskedSymbol ? drawPattern(fillDefinition, node, path, mapping, amount('fill')) : '';
-    if (!fill && !strokeStyle) return texture;
-    const edges = edgeGeometry(path, !!fill, !!strokeStyle, false);
-    if (!edges) return texture;
-    return texture + '<DOMShape isDrawingObject="true">' + matrix(mapping)
-      + (fill ? '<fills><FillStyle index="1">' + fill + '</FillStyle></fills>' : '')
-      + strokeStyle + '<edges>' + edges + '</edges></DOMShape>';
-  }
 
-  function filledMask(path, mapping) {
-    return '<DOMShape isDrawingObject="true">' + matrix(mapping)
-      + '<fills><FillStyle index="1"><SolidColor color="#000000"/></FillStyle></fills><edges>'
-      + edgeGeometry(path, true, false, false) + '</edges></DOMShape>';
-  }
-
-  function drawMask(node, parentMatrix) {
-    if (['title', 'desc'].includes(node.localName) || node.getAttribute('display') === 'none') return '';
-    if (node.hasAttribute('clip-path') || node.hasAttribute('mask')) throw new Error('暂不支持嵌套的裁剪定义。');
-    const mapping = transforms('').matrix(parentMatrix)
-      .matrix(transforms(node.getAttribute('transform') ?? '').toArray()).toArray();
-    if (node.localName === 'g') return children(node).map(child => drawMask(child, mapping)).join('');
-    if (node.localName === 'use') return drawUse(node, mapping, drawMask);
-    if (node.localName === 'line' || node.getAttribute('visibility') === 'hidden') return '';
-    const data = pathData(node);
-    return data ? filledMask(normalizedPath(data), mapping) : '';
-  }
-
-  const activePatterns = new Set();
-  function drawPattern(definition, node, outline, mapping, opacity) {
-    if (!opacity) return '';
-    if (definition.getAttribute('patternUnits') !== 'userSpaceOnUse'
-      || definition.getAttribute('patternContentUnits') === 'objectBoundingBox'
-      || ['viewBox', 'href', 'xlink:href'].some(key => definition.hasAttribute(key))
-      || activePatterns.has(definition)) throw new Error('暂不支持该重复纹理。');
-    const x = number(definition, 'x'), y = number(definition, 'y');
-    const width = number(definition, 'width'), height = number(definition, 'height');
-    if (width <= 0 || height <= 0) return '';
-    const patternMatrix = transforms(definition.getAttribute('patternTransform') ?? '').toArray();
-    const inversePattern = inverse(patternMatrix);
-    const [left, top, right, bottom] = svgPathBbox(normalizedPath(outline.toString(), inversePattern).toString());
-    const firstX = Math.floor((left - x) / width), lastX = Math.ceil((right - x) / width);
-    const firstY = Math.floor((top - y) / height), lastY = Math.ceil((bottom - y) / height);
-    if ((lastX - firstX) * (lastY - firstY) > 4096
-      || ![firstX, firstY, lastX, lastY].every(Number.isSafeInteger)) throw new Error('重复纹理的图块数量超出 FLA 导出范围。');
-    const local = [1, 0, 0, 1, 0, 0];
-    activePatterns.add(definition);
-    let tile;
-    try {
-      const tileArt = children(definition).map(child => draw(child, attributes(definition, defaults), local, opacity)).join('');
-      const tileMask = filledMask(normalizedPath(`M0 0H${width}V${height}H0Z`), local);
-      tile = addMaskedSymbol(definition.getAttribute('id'), tileMask, tileArt, true);
-    } finally {
-      activePatterns.delete(definition);
-    }
-    let tiles = '';
-    for (let row = firstY; row < lastY; row++) {
-      for (let column = firstX; column < lastX; column++) {
-        const position = transforms('').matrix(mapping).matrix(patternMatrix)
-          .translate(x + column * width, y + row * height).toArray();
-        tiles += tile(position);
-      }
-    }
-    return addMaskedSymbol(node.getAttribute('id') || definition.getAttribute('id'), filledMask(outline, mapping), tiles);
+    if (!fill && !strokeStyle) return '';
+    const part = { path, fill, stroke: strokeStyle, width: Math.max(0, weight), rule: props['fill-rule'] };
+    items.push(editable ? part : shapeXml([part], mapping));
   }
 
   const base = transforms(root.getAttribute('transform') ?? '').toArray();
   const parent = transforms('').translate(-x, -y).matrix(base).toArray();
   return new Map(children(root).filter(node => node.localName === 'g').map(node => {
-    try { return [node.getAttribute('id'), draw(node, attributes(root, defaults), parent, alpha(root, 'opacity'))]; }
+    try {
+      const items = [];
+      draw(node, attributes(root, defaults), parent, alpha(root, 'opacity'), items);
+      const content = editable && !grouped
+        ? shapeRows(items).map(row => shapeXml(row)).filter(Boolean).reverse() : items.join('');
+      return [node.getAttribute('id'), content];
+    }
     catch (error) { throw new Error('图层「' + node.getAttribute('id') + '」' + error.message); }
   }));
 }
@@ -309,49 +410,47 @@ function packageFla(filename, document, library = {}) {
   });
 }
 
-function createStaticFla({ root, viewBox, layers }, name, filename) {
-  if (['clip-path', 'mask'].some(key => root.hasAttribute(key) && root.getAttribute(key) !== 'none')) {
-    throw new Error('暂不支持在 SVG 根画布上应用裁剪或遮罩。');
+function createStaticFla({ root, viewBox, layers }, name, filename, grouped = true) {
+  const needsCut = [root, ...Array.from(root.getElementsByTagName('*'))].some(n =>
+    n.hasAttribute('clip-path') || n.hasAttribute('mask') || n.localName === 'pattern' || n.hasAttribute('stroke-dasharray') || n.localName === 'text');
+  if (needsCut) root = require('./svg.cjs').animateSvg({ root, viewBox }, null, true, 'fla');
+  const art = svgLayers(root, viewBox, grouped, true);
+  if (![...art.values()].some(value => value.length)) throw new Error('当前 SVG 没有可导出的可见矢量图形。');
+  const planes = [];
+  let first = true;
+  for (const { id, label } of [...layers].reverse()) {
+    const value = art.get(id) ?? (grouped ? '' : []);
+    const parts = grouped ? [value] : value.length ? value : [''];
+    const parent = parts.length > 1 ? ` parentLayerIndex="${planes.length}"` : '';
+    if (parent) planes.push(`<DOMLayer name="${xml(label)}" color="#47816B" open="false" layerType="folder"/>`);
+    parts.forEach((content, i) => {
+      const selected = first ? ' current="true" isSelected="true"' : '';
+      first = false;
+      const title = parent ? label + '_' + (i + 1) : label;
+      planes.push(`<DOMLayer name="${xml(title)}" color="#47816B"${parent}${selected}><frames>${frame(0, 1, content)}</frames></DOMLayer>`);
+    });
   }
-  const library = {};
-  const includes = [];
-  const stamp = Math.floor(Date.now() / 1000);
-  function addMaskedSymbol(label, mask, content, reusable = false) {
-    if (!mask || !content) return reusable ? () => '' : '';
-    const index = includes.length + 1;
-    const symbol = (label + ' ' + index).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
-    const itemId = stamp.toString(16) + '-' + index.toString(16).padStart(8, '0');
-    const layers = '<DOMLayer name="裁剪形状" layerType="mask" color="#9933CC" locked="true"><frames>'
-      + frame(0, 1, mask) + '</frames></DOMLayer>'
-      + '<DOMLayer name="矢量内容" parentLayerIndex="0" color="#47816B" locked="true"><frames>'
-      + frame(0, 1, content) + '</frames></DOMLayer>';
-    library['LIBRARY/' + symbol + '.xml'] = strToU8(
-      `<DOMSymbolItem ${namespaces} name="${xml(symbol)}" itemID="${itemId}" symbolType="graphic" lastModified="${stamp}"><timeline><DOMTimeline name="${xml(symbol)}"><layers>${layers}</layers></DOMTimeline></timeline></DOMSymbolItem>`);
-    includes.push(`<Include href="${xml(symbol)}.xml" itemIcon="1" loadImmediate="false" itemID="${itemId}" lastModified="${stamp}"/>`);
-    const instance = position => `<DOMSymbolInstance libraryItemName="${xml(symbol)}" symbolType="graphic" loop="single frame">`
-      + (position ? matrix(position) : '<matrix><Matrix/></matrix>') + '<transformationPoint><Point/></transformationPoint></DOMSymbolInstance>';
-    return reusable ? instance : instance();
-  }
-  const art = svgLayers(root, viewBox, addMaskedSymbol);
-  if (![...art.values()].some(Boolean)) throw new Error('当前 SVG 没有可导出的可见矢量图形。');
-  const timeline = [...layers].reverse().map(({ id, label }, index) => {
-    const selected = index === 0 ? ' current="true" isSelected="true"' : '';
-    return `<DOMLayer name="${xml(label)}" color="#47816B"${selected}><frames>${frame(0, 1, art.get(id))}</frames></DOMLayer>`;
-  }).join('');
-  const symbols = includes.length ? '<symbols>' + includes.join('') + '</symbols>' : '';
-  return packageFla(filename, flaDocument(viewBox, 24, name, timeline, symbols), library);
+  return packageFla(filename, flaDocument(viewBox, 24, name, planes.join('')));
 }
 
 function createFla(poses, viewBox, layers, draft, filename) {
-  const art = poses.map(root => svgLayers(root, viewBox));
+  const art = poses.map(root => {
+    const requiresConversion = [root, ...Array.from(root.getElementsByTagName('*'))].some(node =>
+      node.hasAttribute('clip-path') || node.hasAttribute('mask') || node.localName === 'pattern' ||
+      node.hasAttribute('stroke-dasharray') || node.getAttribute('paint-order') && node.getAttribute('paint-order') !== 'normal' ||
+      node.localName === 'text');
+    const converted = requiresConversion ? require('./svg.cjs').animateSvg({ root, viewBox }, null, true, 'fla') : root;
+    return svgLayers(converted, viewBox);
+  });
   const posesAt = framePoses(draft);
+  const totalFrames = posesAt.length;
   const timeline = [...layers].reverse().map(({ id, label }) => {
     const active = id === draft.layer;
     let frames = '';
-    for (let index = 0; index < frameCount;) {
+    for (let index = 0; index < totalFrames;) {
       const shapes = art[posesAt[index]].get(id);
       let end = index + 1;
-      while (end < frameCount && art[posesAt[end]].get(id) === shapes) end++;
+      while (end < totalFrames && art[posesAt[end]].get(id) === shapes) end++;
       frames += frame(index, end - index, shapes);
       index = end;
     }
@@ -362,7 +461,7 @@ function createFla(poses, viewBox, layers, draft, filename) {
   const itemId = stamp.toString(16) + '-00000001';
   const symbol = `<DOMSymbolItem ${namespaces} name="${symbolName}" itemID="${itemId}" symbolType="graphic" lastModified="${stamp}"><timeline><DOMTimeline name="${symbolName}" layerDepthEnabled="true"><layers>${timeline}</layers></DOMTimeline></timeline></DOMSymbolItem>`;
   const instance = `<DOMSymbolInstance libraryItemName="${symbolName}" symbolType="graphic" loop="loop"><matrix><Matrix/></matrix><transformationPoint><Point/></transformationPoint></DOMSymbolInstance>`;
-  const mainLayer = `<DOMLayer name="表情" color="#47816B" current="true" isSelected="true"><frames>${frame(0, frameCount, instance)}</frames></DOMLayer>`;
+  const mainLayer = `<DOMLayer name="${xml(draft.name || '动态')}" color="#47816B" current="true" isSelected="true"><frames>${frame(0, totalFrames, instance)}</frames></DOMLayer>`;
   const symbols = `<symbols><Include href="${symbolName}.xml" itemIcon="1" loadImmediate="false" itemID="${itemId}" lastModified="${stamp}"/></symbols>`;
   return packageFla(filename, flaDocument(viewBox, draft.fps, draft.name, mainLayer, symbols),
     { ['LIBRARY/' + symbolName + '.xml']: strToU8(symbol) });

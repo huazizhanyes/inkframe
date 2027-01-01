@@ -11,9 +11,9 @@ class DrawingQueue {
   }
 
   add(folder, task, provider) {
-    const { id, version, prompt, model, effort, layer, branch, draft, repair } = task.args;
+    const { id, version, prompt, model, effort, layer, branch, draft, repair, refine } = task.args;
     const payload = JSON.stringify({ provider, continuing: task.continuing,
-      args: { id, version, prompt, model, effort, layer, branch, draft, repair } });
+      args: { id, version, prompt, model, effort, layer, branch, draft, repair, refine } });
     this.db.prepare('INSERT OR REPLACE INTO pending VALUES (?, ?, ?, ?, ?)')
       .run(folder, id, task.runId, task.order, payload);
   }
