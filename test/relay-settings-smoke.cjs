@@ -18,7 +18,7 @@ async function main() {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const body = JSON.parse(Buffer.concat(chunks).toString());
-      turns.push({ codex: !!req.headers['session_id'] || /codex/i.test(req.headers['user-agent']),
+      turns.push({
         stream: body.stream, model: body.model, image: body.input.some(entry =>
           Array.isArray(entry.content) && entry.content.some(part => part.type === 'input_image' && part.image_url?.startsWith('data:image/'))) });
       if (key === 'Bearer verified') {
@@ -52,7 +52,7 @@ async function main() {
     const local = path.join(profile, 'local-home');
     await fs.mkdir(local);
     const env = { ...process.env, CODEX_HOME: local, INKFRAME_ENABLE_RELAY: '1',
-      INKFRAME_TEST_DIRECT_RELAY: executablePath ? '1' : '0' };
+      INKFRAME_TEST_DIRECT_RELAY: '0' };
     if (executablePath) {
       delete env.CODEX_CLI_PATH;
       delete env.CODEX_APP_RUNTIME_CLI_PATH;
@@ -190,18 +190,31 @@ async function main() {
     await check('—');
     await dialog.getByText('可用额度不足，请前往中转站查看').waitFor();
     assert.ok(requests.every(item => item.startsWith('GET ')));
+    // Verify the process receiving turn/start. HTTP headers vary with the CLI environment.
+    await app.evaluate(({ app }) => {
+      const load = process.getBuiltinModule('node:module').createRequire(app.getAppPath() + '/package.json');
+      const { Codex } = load('./desktop/codex.cjs');
+      const send = Codex.prototype.send;
+      app.testTurnProcesses = [];
+      Codex.prototype.send = function (message) {
+        if (message.method === 'turn/start') app.testTurnProcesses.push(this.child.spawnfile);
+        return send.call(this, message);
+      };
+    });
     await page.locator('.advanced-connection summary').click();
     await button('测试绘制能力').click();
     await page.getByText('账户可用额度不足，请前往中转站查看。', { exact: true }).waitFor();
     assert.equal((await page.evaluate(() => window.workbench.status())).state, 'ready');
     assert.deepEqual(requests.filter(item => item.startsWith('POST ')), ['POST /v1/responses']);
-    assert.deepEqual(turns, [{ codex: true, stream: true, model: 'gpt-6.3-astra', image: true }]);
+    assert.deepEqual(turns, [{ stream: true, model: 'gpt-6.3-astra', image: true }]);
+    assert.deepEqual(await app.evaluate(({ app }) => app.testTurnProcesses), [status.cli.file]);
     await replace('verified');
     await check('72.50');
     const verified = await page.evaluate(() => window.workbench.verify('gpt-6.3-astra'));
     assert.equal(verified.verifiedModel, 'gpt-6.3-astra');
     assert.equal(verified.provider.id, 'custom:' + site + 'v1');
     assert.deepEqual(turns[1], turns[0]);
+    assert.deepEqual(await app.evaluate(({ app }) => app.testTurnProcesses), [status.cli.file, verified.cli.file]);
     const stored = JSON.parse(await config()).providers.custom.secret;
     assert.ok(stored && stored !== 'verified');
     assert.equal(verified.provider.profiles.custom.secret, undefined);
