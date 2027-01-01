@@ -36,6 +36,7 @@ jobs:
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           if ($env:RELEASE_TAG -ne "v$version") { throw 'Unexpected release tag' }
           npm ci
+      - run: npx playwright install chromium --only-shell
       - run: npm test
       - name: Build x64 NSIS installer
         run: |

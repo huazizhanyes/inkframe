@@ -49,6 +49,7 @@ jobs:
           test "v$(node -p 'require("./package.json").version')" = "$RELEASE_TAG"
           test "$(node -p process.arch)" = "$TARGET_ARCH"
           npm ci
+          npx playwright install chromium --only-shell
           npm test
       - name: Build signed disk image
         if: ${{ !inputs.ad-hoc }}
